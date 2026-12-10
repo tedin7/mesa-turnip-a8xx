@@ -1,0 +1,32 @@
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 712921e..79d1c54 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -23594,8 +23594,25 @@ ir3_nir_post_finalize(struct ir3_shader *shader)
+          const char *v = getenv("TU_CS_OPT");
+          s_cs_opt = (v && v[0]) ? atoi(v) : 0;
+       }
+-      if (s_cs_opt & 23) {
+-         if (OPT(s, ir3_nir_opt_cs_identities, (unsigned)s_cs_opt)) {
++      /* PONS v137: these rules were validated on compute shaders only. Running them on
++       * fragment shaders turned Bannerlord grass black with colour speckles late in battle
++       * (on-device bisect 2026-12-10). Restrict to COMPUTE; TU_CS_ID_ALLSTAGES=1 restores
++       * the old all-stage behaviour for experiments. */
++      static int s_cs_id_all = -1;
++      if (s_cs_id_all < 0) {
++         const char *v = getenv("TU_CS_ID_ALLSTAGES");
++         s_cs_id_all = (v && v[0] == '1') ? 1 : 0;
++      }
++      /* TU_CS_ID_FS_MASK: subset of bits 0/1/2/4 still applied to non-compute stages. */
++      static int s_cs_id_fs = -1;
++      if (s_cs_id_fs < 0) {
++         const char *v = getenv("TU_CS_ID_FS_MASK");
++         s_cs_id_fs = (v && v[0]) ? (atoi(v) & 23) : 0;
++      }
++      unsigned id_mask = (s_cs_id_all || s->info.stage == MESA_SHADER_COMPUTE) ? (unsigned)s_cs_opt
++                         : (((unsigned)s_cs_opt & ~23u) | ((unsigned)s_cs_opt & (unsigned)s_cs_id_fs));
++      if (id_mask & 23) {
++         if (OPT(s, ir3_nir_opt_cs_identities, id_mask)) {
+             OPT(s, nir_opt_cse);
+             OPT(s, nir_opt_dce);
+          }
