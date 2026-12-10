@@ -130,6 +130,30 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
    _mesa_blake3_update(&ctx, &device->compiler_options,
                        sizeof(device->compiler_options));
+   /* Pons: include all custom compiler-affecting env vars in cache_uuid so
+    * MESA_SHADER_CACHE_DISABLE=false never serves stale ISA across flag changes. */
+   static const char *const pons_cache_envs[] = {
+      "TU_STRIP_DEPTH_ONLY_VS", "TU_POW_MUL", "TU_SCHED_READY_PRIO",
+      "TU_FAST_FP16", "TU_FAST_FP16_TEX", "TU_PREFETCH_CHASE",
+      "TU_FAST_MAD", "TU_FAST_F2U", "TU_CS_NO_ZERO_SHARED",
+      "TU_CS_SHARED_FENCE", "TU_BAR_NO_POST_SY", "TU_LICM",
+      "TU_CS_REASSOC", "TU_ROTATE_LOOPS", "TU_CS_SINGLE_WAVE_BAR",
+      "TU_POSTSCHED_PRED_PRIO", "TU_SFU_FOLD", "TU_BLEND_MAT",
+      "TU_VEC_SCALAR_MUL", "TU_FP16_PHI", "TU_ONEHOT_SEL",
+      "TU_SSBO_ONEHOT", "TU_REMAT_SSBO", "TU_CLIFF_SCHED", "TU_SAM_HOIST", "TU_FS_WAVE_TARGET", "TU_FS_WAVE_EXCESS", "TU_EARLY_PREAMBLE", "TU_EARLY_PRE_SAFE", "TU_FS_SAM_HOIST", "TU_SCHED_TEX_CAP", "TU_SAM_FP16", "TU_V116_OPT", "TU_FP16_NORM", "TU_A1_CSE", "TU_A1_DRAIN", "TU_SSBO_ONEHOT", "TU_REMAT_TXL", "TU_PRED_MODE", "TU_FP16_UNIT_PACK", "TU_REMAT_ALU", "TU_EXP2_INT",
+      "TU_FP16_TXL", "TU_FP16_SFU_SAFE", "TU_SAM_CLUSTER",
+      "TU_NIR_SINK", "TU_POSTSCHED_OPT", "TU_UNIFORM_LDS",
+      "TU_TIGHT_CS_SCHED", "TU_FS_RR", "TU_TREE_BALANCE",
+      "TU_V123_CS", "TU_V123_CLOTH", "TU_V123_OPT", "TU_V124_CLOTH",
+      "tu_emulate_alpha_to_coverage",
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(pons_cache_envs); i++) {
+      const char *val = getenv(pons_cache_envs[i]);
+      if (val && val[0]) {
+         _mesa_blake3_update(&ctx, pons_cache_envs[i], strlen(pons_cache_envs[i]) + 1);
+         _mesa_blake3_update(&ctx, val, strlen(val) + 1);
+      }
+   }
    _mesa_blake3_final(&ctx, blake3);
 
    memcpy(uuid, blake3, VK_UUID_SIZE);
@@ -1991,6 +2015,45 @@ tu_init_dri_options(struct tu_instance *instance)
       instance->drirc.perf.allow_concurrent_binning = false;
    if (TU_DEBUG(FORCE_CONCURRENT_BINNING))
       instance->drirc.perf.allow_concurrent_binning = true;
+   {
+      const char *scb = getenv("TU_SELECTIVE_CB");
+      if (scb && scb[0] == '1')
+         instance->drirc.perf.allow_concurrent_binning = true;
+   }
+
+   /* Android Bionic builds with -Dxmlconfig=disabled do not parse 00-turnip-defaults.conf.
+    * Mirror the upstream DXVK/vkd3d defaults when running under DXVK or vkd3d unless overridden. */
+   const char *eng = instance->vk.app_info.engine_name;
+   if (eng && (strstr(eng, "DXVK") || strstr(eng, "vkd3d"))) {
+      if (!getenv("tu_enable_fast_border_color_for_undefined_formats"))
+         instance->drirc.misc.enable_fast_border_color_for_undefined_formats = true;
+      if (!getenv("tu_use_tex_coord_round_nearest_even_mode"))
+         instance->drirc.misc.use_tex_coord_round_nearest_even_mode = true;
+      const char *a2c_env = getenv("tu_emulate_alpha_to_coverage");
+      if (!a2c_env)
+         instance->drirc.misc.emulate_alpha_to_coverage = true;
+      else if (!strcmp(a2c_env, "0") || !strcmp(a2c_env, "false"))
+         instance->drirc.misc.emulate_alpha_to_coverage = false;
+      else
+         instance->drirc.misc.emulate_alpha_to_coverage = true;
+   }
+   const char *dclrz = getenv("disable_conservative_lrz");
+   if (dclrz && (!strcmp(dclrz, "true") || !strcmp(dclrz, "1")))
+      instance->drirc.misc.disable_conservative_lrz = true;
+   const char *ifdd = getenv("tu_ignore_frag_depth_direction");
+   if (ifdd && (!strcmp(ifdd, "true") || !strcmp(ifdd, "1")))
+      instance->drirc.misc.ignore_frag_depth_direction = true;
+   const char *ouc = getenv("tu_override_uncached_as_cache_coherent");
+   if (ouc && (!strcmp(ouc, "true") || !strcmp(ouc, "1")))
+      instance->drirc.misc.override_uncached_as_cache_coherent = true;
+
+   fprintf(stderr, "[TU_PONS_DRIRC] eng=%s fast_border=%d round_rne=%d emu_a2c=%d disable_cons_lrz=%d uncached_coh=%d\n",
+           eng ? eng : "(null)",
+           instance->drirc.misc.enable_fast_border_color_for_undefined_formats,
+           instance->drirc.misc.use_tex_coord_round_nearest_even_mode,
+           instance->drirc.misc.emulate_alpha_to_coverage,
+           instance->drirc.misc.disable_conservative_lrz,
+           instance->drirc.misc.override_uncached_as_cache_coherent);
 }
 
 static uint32_t instance_count = 0;

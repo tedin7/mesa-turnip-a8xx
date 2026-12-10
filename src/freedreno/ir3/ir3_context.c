@@ -21,6 +21,253 @@ should_lower_undef(nir_undef_instr *undef)
    return undef->def.bit_size == 1;
 }
 
+/* PONS v123 (TU_V123_CS bitmask, default 0).
+ *  bit 0 (1): CS: hoist the backward slice of an if condition (pure ALU /
+ *             load_const only) out of the merge block of the preceding if into
+ *             the block before that if.  The compare->branch latency (6 cycles
+ *             on a6xx-a8xx) then overlaps the earlier if instead of being paid
+ *             as nops right before the branch (typ. loop latch "i += N;
+ *             if (i >= n) break;" after an inner if).
+ *  bit 1 (2): same for all other stages.
+ *  bit 2 (4): CS: after a small if/else (no loops/jumps, <= 16 instrs), move
+ *             up to 8 leading divergent pure-ALU instrs of the merge block
+ *             whose sources are available before the if into the block before
+ *             the if (fills the ALU->tex/branch nops at the top of both
+ *             branches, e.g. the 0673_cs Hi-Z "lod 0 ? t#4 : t#6" sample).
+ *  bit 3 (8): same for all other stages (<= 8 instrs, <= 6 moved).
+ * Exact: the same ALU ops are evaluated on the same SSA values; at most they
+ * are evaluated speculatively (pure ALU has no side effects).  Loop-carried
+ * updates (phi users) are cloned (bit 0) or left alone (bit 2) so old/new
+ * induction values never overlap.  Recommended: TU_V123_CS=5 (CS only).
+ */
+unsigned
+pons_v123_cs_bits(void)
+{
+   static int s = -1;
+   if (s < 0) {
+      const char *v = getenv("TU_V123_CS");
+      s = (v && v[0]) ? atoi(v) : 0;
+   }
+   return (unsigned)s;
+}
+
+static bool
+pons_v123_collect(nir_instr *instr, nir_block *bm, nir_block *bp,
+                  struct set *slice, unsigned *budget)
+{
+   if (instr->block != bm)
+      return nir_block_dominates(instr->block, bp);
+   if (_mesa_set_search(slice, instr))
+      return true;
+   if (*budget == 0)
+      return false;
+   (*budget)--;
+   if (instr->type == nir_instr_type_load_const) {
+      _mesa_set_add(slice, instr);
+      return true;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      if (!pons_v123_collect(nir_def_instr(alu->src[i].src.ssa), bm, bp, slice,
+                             budget))
+         return false;
+   }
+   _mesa_set_add(slice, instr);
+   return true;
+}
+
+/* true if the if contains a loop: hoisting a predicate across a whole inner
+ * loop gains nothing and costs predicate registers (reloads at back edges).
+ */
+static bool
+pons_v123_if_has_loop(nir_cf_node *nif)
+{
+   nir_foreach_block_in_cf_node (b, nif) {
+      for (nir_cf_node *p = b->cf_node.parent; p && p != nif; p = p->parent) {
+         if (p->type == nir_cf_node_loop)
+            return true;
+      }
+   }
+   return false;
+}
+
+static nir_def *
+pons_v123_def(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_alu)
+      return &nir_instr_as_alu(instr)->def;
+   return &nir_instr_as_load_const(instr)->def;
+}
+
+static int
+pons_v123_index(nir_instr **arr, unsigned n, nir_instr *instr)
+{
+   for (unsigned i = 0; i < n; i++)
+      if (arr[i] == instr)
+         return (int)i;
+   return -1;
+}
+
+/* bit 2/3: small if/else (no loops/jumps, <= 8 instrs) followed by a merge
+ * block: move up to 6 leading pure-ALU instrs of the merge block whose
+ * sources are available before the if into the block before the if.  They
+ * then fill the ALU->tex/branch latency nops at the start of each branch
+ * (e.g. 0673_cs Hi-Z "lod 0 ? t#4 : t#6" sample).  No jumps in the if, so the
+ * merge block post-dominates: nothing is speculated.
+ */
+static bool
+pons_v123_small_if(nir_cf_node *node, unsigned limit)
+{
+   unsigned n = 0;
+   nir_foreach_block_in_cf_node (b, node) {
+      for (nir_cf_node *p = b->cf_node.parent; p && p != node; p = p->parent) {
+         if (p->type == nir_cf_node_loop)
+            return false;
+      }
+      nir_foreach_instr (instr, b) {
+         if (instr->type == nir_instr_type_jump)
+            return false;
+         if (instr->type != nir_instr_type_phi)
+            n++;
+      }
+   }
+   return n <= limit;
+}
+
+static bool
+pons_v123_hoist_merge_alu(nir_block *bm, nir_block *bp, bool big)
+{
+   unsigned moved = 0, scanned = 0;
+   nir_foreach_instr_safe (instr, bm) {
+      if (moved >= (big ? 8u : 6u) || ++scanned > (big ? 32u : 24u))
+         break;
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      /* uniform -> scalar ALU (doesn't fill vector nops); phi users ->
+       * loop-carried update, hoisting it would overlap old/new values and
+       * force a copy on the back edge.
+       */
+      if (!alu->def.divergent)
+         continue;
+      bool ok = true;
+      nir_foreach_use (use, &alu->def) {
+         if (nir_src_use_instr(use)->type == nir_instr_type_phi)
+            ok = false;
+      }
+      for (unsigned k = 0; ok && k < nir_op_infos[alu->op].num_inputs; k++) {
+         nir_instr *si = nir_def_instr(alu->src[k].src.ssa);
+         if (!nir_block_dominates(si->block, bp) &&
+             si->type != nir_instr_type_load_const)
+            ok = false;
+      }
+      if (!ok)
+         continue;
+      for (unsigned k = 0; k < nir_op_infos[alu->op].num_inputs; k++) {
+         nir_instr *si = nir_def_instr(alu->src[k].src.ssa);
+         if (si->block == bm)
+            nir_instr_move(nir_after_block(bp), si);
+      }
+      nir_instr_move(nir_after_block(bp), instr);
+      moved++;
+   }
+   return moved > 0;
+}
+
+/* Move (or, when the value has other users, clone) the slice so that live
+ * ranges of values used outside the slice are not extended (e.g. a loop
+ * induction "i + 256" feeding both the exit compare and the phi).
+ */
+static bool
+pons_v123_hoist_branch_cond(nir_shader *s, unsigned mode)
+{
+   bool progress = false;
+   struct set *slice = _mesa_pointer_set_create(NULL);
+   nir_divergence_analysis(s);
+   nir_foreach_function_impl (impl, s) {
+      bool impl_progress = false;
+      nir_metadata_require(impl, nir_metadata_dominance);
+      nir_foreach_block (bm, impl) {
+         nir_cf_node *next = nir_cf_node_next(&bm->cf_node);
+         nir_cf_node *prev = nir_cf_node_prev(&bm->cf_node);
+         if ((mode & 2) && prev && prev->type == nir_cf_node_if &&
+             pons_v123_small_if(prev, (mode & 4) ? 16 : 8)) {
+            impl_progress |= pons_v123_hoist_merge_alu(
+               bm, nir_cf_node_as_block(nir_cf_node_prev(prev)), mode & 4);
+         }
+         if (!(mode & 1) || !next || next->type != nir_cf_node_if || !prev ||
+             prev->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(next);
+         nir_instr *ci = nir_def_instr(nif->condition.ssa);
+         if (ci->block != bm)
+            continue;
+         /* uniform conditions go to the scalar ALU ((ss), no nops) */
+         if (pons_v123_if_has_loop(prev) ||
+             !nir_src_is_divergent(&nif->condition))
+            continue;
+         nir_block *bp = nir_cf_node_as_block(nir_cf_node_prev(prev));
+         _mesa_set_clear(slice, NULL);
+         unsigned budget = 12;
+         if (!pons_v123_collect(ci, bm, bp, slice, &budget))
+            continue;
+         nir_instr *arr[16];
+         bool excl[16];
+         nir_def *repl[16];
+         unsigned n = 0;
+         nir_foreach_instr (instr, bm) {
+            if (_mesa_set_search(slice, instr))
+               arr[n++] = instr;
+         }
+         unsigned clones = 0;
+         for (int i = (int)n - 1; i >= 0; i--) {
+            bool ex = true;
+            nir_foreach_use_including_if (use, pons_v123_def(arr[i])) {
+               if (nir_src_is_if(use)) {
+                  if (nir_src_use_if(use) != nif)
+                     ex = false;
+               } else {
+                  int j = pons_v123_index(arr, n, nir_src_use_instr(use));
+                  if (j < 0 || !excl[j])
+                     ex = false;
+               }
+            }
+            excl[i] = ex;
+            clones += !ex;
+         }
+         if (clones > 4)
+            continue;
+         for (unsigned i = 0; i < n; i++) {
+            nir_instr *instr = arr[i];
+            if (!excl[i]) {
+               instr = nir_instr_clone(s, arr[i]);
+               nir_instr_insert(nir_after_block(bp), instr);
+            } else {
+               nir_instr_move(nir_after_block(bp), instr);
+            }
+            repl[i] = pons_v123_def(instr);
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               for (unsigned k = 0; k < nir_op_infos[alu->op].num_inputs; k++) {
+                  int j = pons_v123_index(arr, n, nir_def_instr(alu->src[k].src.ssa));
+                  if (j >= 0 && !excl[j])
+                     nir_src_rewrite(&alu->src[k].src, repl[j]);
+               }
+            }
+         }
+         int r = pons_v123_index(arr, n, ci);
+         if (r >= 0 && !excl[r])
+            nir_src_rewrite(&nif->condition, repl[r]);
+         impl_progress = true;
+      }
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+   _mesa_set_destroy(slice, NULL);
+   return progress;
+}
+
 struct ir3_context *
 ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
                  struct ir3_shader_variant *so)
@@ -137,9 +384,21 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
     */
    NIR_PASS(_, ctx->s, nir_lower_undef_to_zero, should_lower_undef);
 
+   bool ctx_has_loop = false;
+   if (ctx->s->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_foreach_function_impl(impl_l, ctx->s) {
+         nir_foreach_block(blk_l, impl_l) {
+            if (blk_l->cf_node.parent && blk_l->cf_node.parent->type == nir_cf_node_loop) {
+               ctx_has_loop = true;
+               break;
+            }
+         }
+         if (ctx_has_loop) break;
+      }
+   }
    bool vectorized = false;
    NIR_PASS(vectorized, ctx->s, nir_opt_vectorize, ir3_nir_vectorize_filter,
-            NULL);
+            (void *)(uintptr_t)ctx_has_loop);
 
    if (vectorized) {
       NIR_PASS(_, ctx->s, nir_opt_undef);
@@ -153,6 +412,35 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
        * canonical form again.
        */
       NIR_PASS(_, ctx->s, nir_opt_if, 0);
+   }
+
+   {
+      static int s_pv_sink = -1;
+      if (s_pv_sink < 0) {
+         const char *v = getenv("TU_POSTVEC_SINK");
+         s_pv_sink = (v && v[0] >= '1' && v[0] <= '4') ? (v[0] - '0') : 0;
+      }
+      int eff_pv_sink = pons_occ_rescue_pass ? 2 : s_pv_sink;
+      if (eff_pv_sink >= 1 && ctx->s->info.stage == MESA_SHADER_FRAGMENT &&
+          (eff_pv_sink != 4 || ctx_has_loop)) {
+         nir_move_options mopts = nir_move_const_undef | nir_move_copies |
+                                  nir_move_alu | nir_move_comparisons |
+                                  nir_dont_move_byte_word_vecs;
+         if (eff_pv_sink >= 2)
+            mopts |= nir_move_load_ubo | nir_move_load_input;
+         if (eff_pv_sink == 3)
+            mopts |= nir_move_load_ssbo;
+         NIR_PASS(_, ctx->s, nir_opt_sink, mopts);
+      }
+   }
+
+   {
+      unsigned v123 = pons_v123_cs_bits() >>
+         (ctx->s->info.stage == MESA_SHADER_COMPUTE ? 0 : 1);
+      unsigned v123_mode = (v123 & 1) | ((v123 >> 1) & 2) |
+         (ctx->s->info.stage == MESA_SHADER_COMPUTE ? 4 : 0);
+      if (v123_mode & 3)
+         NIR_PASS(_, ctx->s, pons_v123_hoist_branch_cond, v123_mode);
    }
 
    NIR_PASS(progress, ctx->s, nir_convert_to_lcssa, true, true);

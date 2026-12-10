@@ -230,6 +230,29 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
        * correlated with dynamic branching).  For fp16 apps, the increased ALU
        * rate made it worth it regardless.
        */
+      if (v->type == MESA_SHADER_COMPUTE && v->shared_size >= 16384 &&
+          !v->local_size_variable) {
+         static int s_cs_dbl = -1;
+         if (s_cs_dbl < 0) {
+            const char *ev = getenv("TU_CS_DBL_TS");
+            s_cs_dbl = (ev && ev[0] >= '1' && ev[0] <= '2') ? (ev[0] - '0') : 0;
+         }
+         unsigned wg = v->local_size[0] * v->local_size[1] * v->local_size[2];
+         if (s_cs_dbl >= 1 && wg == 128 && regs_count * 2 <= compiler->reg_size_vec4)
+            return true;
+      }
+      if (v->type == MESA_SHADER_FRAGMENT) {
+         static int s_fs_dbl_max = -2;
+         if (s_fs_dbl_max == -2) {
+            const char *ev = getenv("TU_FS_DBL_TS_MAX");
+            s_fs_dbl_max = (ev && ev[0]) ? atoi(ev) : -1;
+         }
+         if (s_fs_dbl_max >= 0) {
+            unsigned cap = MIN2((unsigned)s_fs_dbl_max, compiler->reg_size_vec4 / 2);
+            if (!v->ir || uses_significant_16bit_alu(v))
+               return regs_count <= cap;
+         }
+      }
       if (!v->ir || uses_significant_16bit_alu(v)) {
          /* Check that doubling the threadsize wouldn't exceed the regfile size */
          return regs_count * 2 <= compiler->reg_size_vec4;
@@ -272,7 +295,15 @@ ir3_get_reg_independent_max_waves(struct ir3_shader_variant *v,
       /* Shared is allocated in chunks of 1k */
       unsigned shared_per_wg = ALIGN_POT(v->shared_size, 1024);
       if (shared_per_wg > 0 && !v->local_size_variable) {
-         unsigned wgs_per_core = compiler->info->cs_shared_mem_size / shared_per_wg;
+         static int s_lm_kb = -1;
+         if (s_lm_kb < 0) {
+            const char *lv = getenv("TU_CS_LM_KB");
+            s_lm_kb = (lv && lv[0] >= '1' && lv[0] <= '9') ? atoi(lv) : 0;
+         }
+         unsigned lm_bytes = (s_lm_kb >= 32 && s_lm_kb <= 128)
+            ? (unsigned)s_lm_kb * 1024u
+            : compiler->info->cs_shared_mem_size;
+         unsigned wgs_per_core = lm_bytes / shared_per_wg;
 
          max_waves = MIN2(max_waves, waves_per_wg * wgs_per_core);
       }

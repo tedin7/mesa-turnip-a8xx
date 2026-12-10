@@ -19,6 +19,7 @@
 #include "ir3/ir3_nir.h"
 #include "tu_buffer.h"
 #include "tu_cmd_buffer.h"
+#include "tu_queue.h"
 #include "tu_cs.h"
 #include "tu_descriptor_set.h"
 #include "tu_formats.h"
@@ -26,6 +27,9 @@
 #include "tu_lrz.h"
 #include "tu_scratch_ram.h"
 #include "tu_tracepoints.h"
+
+#include <pthread.h>
+#include <stdio.h>
 
 static const VkOffset2D blt_no_coord = { ~0, ~0 };
 
@@ -780,6 +784,13 @@ r2d_setup(struct tu_cmd_buffer *cmd,
    assert(dst_samples == VK_SAMPLE_COUNT_1_BIT);
 
    if (!cmd->state.pass) {
+      if (cmd->state.pending_r2d_inval) {
+         tu_flush_for_access<CHIP>(&cmd->state.cache, TU_ACCESS_NONE,
+                                   TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE);
+         if (cmd->state.cache.flush_bits & TU_CMD_FLAG_CACHE_CLEAN)
+            cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+         cmd->state.pending_r2d_inval = false;
+      }
       tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_SYSMEM);
    }
 
@@ -810,6 +821,10 @@ r2d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    if (cmd->device->physical_device->info->props.blit_wfi_quirk)
       tu_cs_emit_wfi(cs);
 
+   if (!cmd->state.pass) {
+      cmd->state.transfer_ccu_dirty = true;
+      pons_r2d_audit_add(PONS_R2D_RUN_R2D, 1);
+   }
    tu_cs_emit_pkt7(cs, CP_BLIT, 1);
    tu_cs_emit(cs, CP_BLIT_0_OP(BLIT_OP_SCALE));
 
@@ -1085,6 +1100,70 @@ build_clear_fs_shader(unsigned mrts)
    return b->shader;
 }
 
+static nir_shader *
+build_copy_buf_cs_shader(unsigned block_size)
+{
+   nir_builder _b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                     "copy_buf_%u cs", block_size);
+   nir_builder *b = &_b;
+   b->shader->info.workgroup_size[0] = 64;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+
+   nir_def *src_va = nir_pack_64_2x32(b, load_const(b, 0, 2));
+   nir_def *dst_va = nir_pack_64_2x32(b, load_const(b, 2, 2));
+   nir_def *count  = load_const(b, 4, 1);
+
+   nir_def *wgid = nir_channel(b, nir_load_workgroup_id(b), 0);
+   nir_def *lid  = nir_channel(b, nir_load_local_invocation_id(b), 0);
+   nir_def *gid  = nir_iadd(b, nir_ishl_imm(b, wgid, 6), lid);
+
+   nir_if *nif = nir_push_if(b, nir_ult(b, gid, count));
+   {
+      unsigned shift = (block_size == 16) ? 4 : 2;
+      unsigned comps = (block_size == 16) ? 4 : 1;
+      nir_def *off = nir_u2u64(b, nir_ishl_imm(b, gid, shift));
+      nir_def *val = nir_load_global(b, comps, 32, nir_iadd(b, src_va, off),
+                                     .align_mul = block_size);
+      nir_store_global(b, val, nir_iadd(b, dst_va, off),
+                       .write_mask = (1u << comps) - 1,
+                       .align_mul = block_size);
+   }
+   nir_pop_if(b, nif);
+
+   return b->shader;
+}
+
+static nir_shader *
+build_fill_buf_cs_shader(void)
+{
+   nir_builder _b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "fill_buf_4 cs");
+   nir_builder *b = &_b;
+   b->shader->info.workgroup_size[0] = 64;
+   b->shader->info.workgroup_size[1] = 1;
+   b->shader->info.workgroup_size[2] = 1;
+
+   nir_def *dst_va = nir_pack_64_2x32(b, load_const(b, 0, 2));
+   nir_def *count  = load_const(b, 2, 1);
+   nir_def *data   = load_const(b, 3, 1);
+
+   nir_def *wgid = nir_channel(b, nir_load_workgroup_id(b), 0);
+   nir_def *lid  = nir_channel(b, nir_load_local_invocation_id(b), 0);
+   nir_def *gid  = nir_iadd(b, nir_ishl_imm(b, wgid, 6), lid);
+
+   nir_if *nif = nir_push_if(b, nir_ult(b, gid, count));
+   {
+      nir_def *off = nir_u2u64(b, nir_ishl_imm(b, gid, 2));
+      nir_store_global(b, data, nir_iadd(b, dst_va, off),
+                       .write_mask = 0x1, .align_mul = 4);
+   }
+   nir_pop_if(b, nif);
+
+   return b->shader;
+}
+
 static void
 compile_shader(struct tu_device *dev, struct nir_shader *nir,
                unsigned consts, unsigned *offset, enum global_shader idx)
@@ -1151,6 +1230,9 @@ tu_init_clear_blit_shaders(struct tu_device *dev)
       compile_shader(dev, build_clear_fs_shader(num_rts), num_rts, &offset,
                      static_cast<enum global_shader>(GLOBAL_SH_FS_CLEAR0 + num_rts));
    }
+   compile_shader(dev, build_copy_buf_cs_shader(16), 2, &offset, GLOBAL_SH_CS_COPY_BUF_16);
+   compile_shader(dev, build_copy_buf_cs_shader(4), 2, &offset, GLOBAL_SH_CS_COPY_BUF_4);
+   compile_shader(dev, build_fill_buf_cs_shader(), 1, &offset, GLOBAL_SH_CS_FILL_BUF_4);
 }
 
 void
@@ -1932,6 +2014,13 @@ r3d_setup(struct tu_cmd_buffer *cmd,
    fixup_dst_format(src_format, &dst_format, &fmt);
 
    if (!cmd->state.pass || (blit_param & R3D_OUTSIDE_PASS)) {
+      if (!cmd->state.pass && cmd->state.pending_r2d_inval) {
+         tu_flush_for_access<CHIP>(&cmd->state.cache, TU_ACCESS_NONE,
+                                   TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE);
+         if (cmd->state.cache.flush_bits & TU_CMD_FLAG_CACHE_CLEAN)
+            cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+         cmd->state.pending_r2d_inval = false;
+      }
       tu_emit_cache_flush_ccu<CHIP>(cmd, cs, TU_CMD_CCU_SYSMEM);
       tu6_emit_window_scissor<CHIP>(cs, 0, 0, 0x3fff, 0x3fff);
       if (cmd->device->physical_device->info->props.has_hw_bin_scaling) {
@@ -2052,6 +2141,10 @@ r3d_setup(struct tu_cmd_buffer *cmd,
 static void
 r3d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
+   if (!cmd->state.pass) {
+      cmd->state.transfer_ccu_dirty = true;
+      pons_r2d_audit_add(PONS_R2D_RUN_R3D, 1);
+   }
    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
    tu_cs_emit(cs, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_RECTLIST) |
                   CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
@@ -2481,6 +2574,10 @@ tu6_clear_lrz(struct tu_cmd_buffer *cmd,
 {
    const struct blit_ops *ops = &r2d_ops<CHIP>;
 
+   uint64_t wf_lrz_i0 = 0, wf_lrz_i1 = 0;
+   bool wf_lrz_t = __builtin_expect(pons_wf_enabled(), 0) && !cmd->state.wf_in_rp &&
+      pons_wf_alloc(cmd->device, PONS_WF_LRZ_CLEAR, (image->vk.extent.width << 16) | image->vk.extent.height, image->vk.format, &wf_lrz_i0, &wf_lrz_i1);
+   if (wf_lrz_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_lrz_i0, CP_ALWAYS_ON_COUNTER(CHIP)); }
    trace_start_slow_clear_lrz(&cmd->trace, &cmd->cs, cmd, image->vk.format,
                               image->vk.extent.width, image->vk.extent.height);
    trace_warning_slow_clear_lrz(&cmd->trace, cs, cmd);
@@ -2520,6 +2617,7 @@ tu6_clear_lrz(struct tu_cmd_buffer *cmd,
       TU_CMD_FLAG_WAIT_FOR_IDLE;
 
    trace_end_slow_clear_lrz(&cmd->trace, &cmd->cs);
+   if (wf_lrz_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_lrz_i1, CP_ALWAYS_ON_COUNTER(CHIP)); }
 }
 TU_GENX(tu6_clear_lrz);
 
@@ -2797,6 +2895,11 @@ tu6_blit_image(struct tu_cmd_buffer *cmd,
       src_image->vk.format, info->srcSubresource.aspectMask);
    enum pipe_format dst_format = tu_aspects_to_plane(
       dst_image->vk.format, info->dstSubresource.aspectMask);
+   pons_r2d_audit_add(PONS_R2D_BLIT_IMG, (uint64_t)dst_image->vk.extent.width * dst_image->vk.extent.height);
+   uint64_t wf_bl_i0 = 0, wf_bl_i1 = 0;
+   bool wf_bl_t = __builtin_expect(pons_wf_enabled(), 0) && cs == &cmd->cs && !cmd->state.wf_in_rp &&
+      pons_wf_alloc(cmd->device, PONS_WF_BLIT_IMG, (dst_image->vk.extent.width << 16) | dst_image->vk.extent.height, dst_image->vk.format, &wf_bl_i0, &wf_bl_i1);
+   if (wf_bl_t) { tu_cs_emit_wfi(cs); cs->reg_to_mem(wf_bl_i0, CP_ALWAYS_ON_COUNTER(CHIP)); }
    trace_start_blit_image(&cmd->trace, cs, cmd, ops == &r3d_ops<CHIP>,
                           src_image->vk.format, dst_image->vk.format, layers);
 
@@ -2873,6 +2976,7 @@ tu6_blit_image(struct tu_cmd_buffer *cmd,
    ops->teardown(cmd, cs);
 
    trace_end_blit_image(&cmd->trace, cs);
+   if (wf_bl_t) { tu_cs_emit_wfi(cs); cs->reg_to_mem(wf_bl_i1, CP_ALWAYS_ON_COUNTER(CHIP)); }
 }
 
 template <chip CHIP>
@@ -2882,8 +2986,11 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
 
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, src_image, pBlitImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pBlitImageInfo->dstImage);
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+      pons_rt_xfer(cmd, "BLIT", src_image, dst_image);
 
    for (uint32_t i = 0; i < pBlitImageInfo->regionCount; ++i) {
       /* can't blit both depth and stencil at once with D32_S8
@@ -3067,9 +3174,18 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
                          const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, dst_image, pCopyBufferToImageInfo->dstImage);
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+      pons_rt_xfer(cmd, "COPY_BUF2IMG", NULL, dst_image);
    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferToImageInfo->srcBuffer);
 
+   pons_r2d_audit_add(PONS_R2D_COPY_BUF2IMG, (uint64_t)dst_image->vk.extent.width * dst_image->vk.extent.height);
+   uint32_t wf_b2i_tag = pCopyBufferToImageInfo->regionCount ? ((pCopyBufferToImageInfo->pRegions[0].imageExtent.width << 16) | (pCopyBufferToImageInfo->pRegions[0].imageExtent.height & 0xffffu)) : 0;
+   uint64_t wf_b2i_i0 = 0, wf_b2i_i1 = 0;
+   bool wf_b2i_t = __builtin_expect(pons_wf_enabled(), 0) && !cmd->state.wf_in_rp &&
+      pons_wf_alloc(cmd->device, PONS_WF_COPY_BUF2IMG, wf_b2i_tag, dst_image->vk.format, &wf_b2i_i0, &wf_b2i_i1);
+   if (wf_b2i_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_b2i_i0, CP_ALWAYS_ON_COUNTER(CHIP)); }
    trace_start_copy_buffer_to_image(&cmd->trace, &cmd->cs, cmd, dst_image->vk.format);
 
    for (unsigned i = 0; i < pCopyBufferToImageInfo->regionCount; ++i)
@@ -3081,6 +3197,7 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    }
 
    trace_end_copy_buffer_to_image(&cmd->trace, &cmd->cs);
+   if (wf_b2i_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_b2i_i1, CP_ALWAYS_ON_COUNTER(CHIP)); }
 }
 TU_GENX(tu_CmdCopyBufferToImage2);
 
@@ -3288,9 +3405,18 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                          const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, src_image, pCopyImageToBufferInfo->srcImage);
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+      pons_rt_xfer(cmd, "COPY_IMG2BUF", src_image, NULL);
    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyImageToBufferInfo->dstBuffer);
 
+   pons_r2d_audit_add(PONS_R2D_COPY_IMG2BUF, (uint64_t)src_image->vk.extent.width * src_image->vk.extent.height);
+   uint32_t wf_i2b_tag = pCopyImageToBufferInfo->regionCount ? ((pCopyImageToBufferInfo->pRegions[0].imageExtent.width << 16) | (pCopyImageToBufferInfo->pRegions[0].imageExtent.height & 0xffffu)) : 0;
+   uint64_t wf_i2b_i0 = 0, wf_i2b_i1 = 0;
+   bool wf_i2b_t = __builtin_expect(pons_wf_enabled(), 0) && !cmd->state.wf_in_rp &&
+      pons_wf_alloc(cmd->device, PONS_WF_COPY_IMG2BUF, wf_i2b_tag, src_image->vk.format, &wf_i2b_i0, &wf_i2b_i1);
+   if (wf_i2b_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_i2b_i0, CP_ALWAYS_ON_COUNTER(CHIP)); }
    trace_start_copy_image_to_buffer(&cmd->trace, &cmd->cs, cmd, src_image->vk.format);
 
    bool unaligned_store = false;
@@ -3302,6 +3428,7 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    after_buffer_unaligned_buffer_store<CHIP>(cmd, unaligned_store);
 
    trace_end_copy_image_to_buffer(&cmd->trace, &cmd->cs);
+   if (wf_i2b_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_i2b_i1, CP_ALWAYS_ON_COUNTER(CHIP)); }
 }
 TU_GENX(tu_CmdCopyImageToBuffer2);
 
@@ -3421,6 +3548,113 @@ image_is_r8g8(struct tu_image *image)
       vk_format_get_nr_components(image->vk.format) == 2;
 }
 
+/* PONS v120: TU_COPY_REINTERP (default 0 = upstream) / TU_COPY_LOG.
+ * Upstream copies between two UBWC images whose copy formats differ (and whose
+ * source is not mutable) through a linear staging BO: 2 r2d passes plus
+ * CCU clean/inval + UCHE inval + WFI in between (~2.4x the cost of a direct
+ * copy).  On a7xx-gen3/a8xx UBWC is format-agnostic for equal cpp
+ * (ubwc_all_formats_compatible), which Turnip already relies on when it
+ * reinterprets mutable UBWC sources in the branch above.
+ *  1: only the 32-bit single-channel class {R32_FLOAT, R32_UINT, R32_SINT,
+ *     Z32_FLOAT}: both sides then use FMT6_32_* exactly like the existing
+ *     same-format D32->D32 r2d copy.
+ *  2: any equal-cpp single-sample pair except packed depth/stencil, S8, YUV.
+ */
+static int
+pons_copy_reinterp_mode(void)
+{
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_COPY_REINTERP");
+      s_v = (e && e[0] >= '0' && e[0] <= '2') ? (e[0] - '0') : 0;
+   }
+   return s_v;
+}
+
+static bool
+pons_fmt_is_r32_class(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_R32_FLOAT || f == PIPE_FORMAT_R32_UINT ||
+          f == PIPE_FORMAT_R32_SINT || f == PIPE_FORMAT_Z32_FLOAT;
+}
+
+static bool
+pons_fmt_reinterp_blocked(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_Z24_UNORM_S8_UINT || f == PIPE_FORMAT_Z24X8_UNORM ||
+          f == PIPE_FORMAT_X24S8_UINT || f == PIPE_FORMAT_S8_UINT ||
+          f == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT || f == PIPE_FORMAT_Y8_UNORM ||
+          util_format_is_yuv(f) || util_format_is_compressed(f);
+}
+
+template <chip CHIP>
+static bool
+pons_copy_reinterp_ok(struct tu_cmd_buffer *cmd,
+                      const struct tu_image *src_image,
+                      const struct tu_image *dst_image,
+                      enum pipe_format src_format,
+                      enum pipe_format dst_format)
+{
+   const int mode = pons_copy_reinterp_mode();
+   if (!mode || CHIP < A8XX)
+      return false;
+   if (!cmd->device->physical_device->info->props.ubwc_all_formats_compatible)
+      return false;
+   if (src_image->layout[0].nr_samples != 1 || dst_image->layout[0].nr_samples != 1)
+      return false;
+   if (util_format_get_blocksize(src_format) != util_format_get_blocksize(dst_format))
+      return false;
+   if (mode == 1)
+      return pons_fmt_is_r32_class(src_format) && pons_fmt_is_r32_class(dst_format);
+   return !pons_fmt_reinterp_blocked(src_format) && !pons_fmt_reinterp_blocked(dst_format);
+}
+
+static void
+pons_copy_log(const struct tu_image *src_image, const struct tu_image *dst_image,
+              enum pipe_format src_fmt0, enum pipe_format dst_fmt0,
+              const VkExtent3D *extent, const char *path)
+{
+   static int s_en = -1;
+   if (__builtin_expect(s_en < 0, 0)) {
+      const char *e = getenv("TU_COPY_LOG");
+      s_en = (e && e[0] == '1') ? 1 : 0;
+   }
+   if (__builtin_expect(!s_en, 1))
+      return;
+   static pthread_mutex_t s_mtx = PTHREAD_MUTEX_INITIALIZER;
+   static uint64_t s_seen[256];
+   static uint32_t s_nseen = 0;
+   const uint64_t key = ((uint64_t)(src_fmt0 & 0x3ff) << 54) ^ ((uint64_t)(dst_fmt0 & 0x3ff) << 44) ^
+                        ((uint64_t)(extent->width & 0x3fff) << 30) ^ ((uint64_t)(extent->height & 0x3fff) << 16) ^
+                        ((uint64_t)(uint8_t)path[0] << 8) ^ (uint64_t)(uint8_t)path[1];
+   pthread_mutex_lock(&s_mtx);
+   for (uint32_t i = 0; i < s_nseen; i++) {
+      if (s_seen[i] == key) {
+         pthread_mutex_unlock(&s_mtx);
+         return;
+      }
+   }
+   if (s_nseen < 256)
+      s_seen[s_nseen++] = key;
+   char line[320];
+   snprintf(line, sizeof(line),
+            "[TU_COPY_LOG] %s %ux%ux%u src=%s(vk%d ubwc%d mut%d tile%d) dst=%s(vk%d ubwc%d mut%d tile%d)\n",
+            path, extent->width, extent->height, extent->depth,
+            util_format_short_name(src_fmt0), (int)src_image->vk.format,
+            (int)src_image->layout[0].ubwc, (int)src_image->layout[0].is_mutable,
+            (int)src_image->layout[0].tile_mode,
+            util_format_short_name(dst_fmt0), (int)dst_image->vk.format,
+            (int)dst_image->layout[0].ubwc, (int)dst_image->layout[0].is_mutable,
+            (int)dst_image->layout[0].tile_mode);
+   fputs(line, stderr);
+   FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/copy_paths.log", "a");
+   if (f) {
+      fputs(line, f);
+      fclose(f);
+   }
+   pthread_mutex_unlock(&s_mtx);
+}
+
 template <chip CHIP>
 static void
 tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
@@ -3463,6 +3697,8 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
 
    enum pipe_format dst_format = copy_format(dst_image->vk.format, info->dstSubresource.aspectMask);
    enum pipe_format src_format = copy_format(src_image->vk.format, info->srcSubresource.aspectMask);
+   const enum pipe_format pons_src_fmt0 = src_format, pons_dst_fmt0 = dst_format;
+   bool pons_reinterp = false;
 
    /* note: could use "R8_UNORM" when no UBWC */
    unsigned blit_param = 0;
@@ -3518,6 +3754,13 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
       src_format = dst_format;
    } else if (!dst_image->layout[0].ubwc || src_image->layout[0].is_mutable) {
       dst_format = src_format;
+   } else if (pons_copy_reinterp_ok<CHIP>(cmd, src_image, dst_image,
+                                           src_format, dst_format)) {
+      /* PONS v120 (TU_COPY_REINTERP): format-agnostic UBWC on a8xx, read the
+       * source with the destination format (same as the mutable case above).
+       */
+      src_format = dst_format;
+      pons_reinterp = true;
    } else {
       /* Both formats use UBWC and so neither can be reinterpreted.
        * TODO: We could do an in-place decompression of the dst instead.
@@ -3525,6 +3768,11 @@ tu_copy_image_to_image(struct tu_cmd_buffer *cmd,
       perf_debug(cmd->device, "TODO: Do in-place UBWC decompression for UBWC->UBWC blits");
       use_staging_blit = true;
    }
+
+   pons_copy_log(src_image, dst_image, pons_src_fmt0, pons_dst_fmt0, &extent,
+                 use_staging_blit ? "staging" :
+                 pons_reinterp ? "pons_reinterp" :
+                 pons_src_fmt0 == pons_dst_fmt0 ? "same_fmt" : "upstream_reinterp");
 
    struct fdl6_view dst, src;
 
@@ -3654,9 +3902,20 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
                  const VkCopyImageInfo2 *pCopyImageInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+      pons_rt_xfer(cmd, "COPY_IMG", src_image, dst_image);
 
+   pons_r2d_audit_add(PONS_R2D_COPY_IMG, (uint64_t)dst_image->vk.extent.width * dst_image->vk.extent.height);
+   uint32_t wf_ci_tag = pCopyImageInfo->regionCount ? ((pCopyImageInfo->pRegions[0].extent.width << 16) | (pCopyImageInfo->pRegions[0].extent.height & 0xffffu)) : 0;
+   uint64_t wf_ci_i0 = 0, wf_ci_i1 = 0;
+   bool wf_ci_t = __builtin_expect(pons_wf_enabled(), 0) && !cmd->state.wf_in_rp &&
+      pons_wf_alloc(cmd->device, PONS_WF_COPY_IMG, wf_ci_tag,
+                    ((uint32_t)src_image->vk.format << 16) | ((uint32_t)dst_image->vk.format & 0xffffu),
+                    &wf_ci_i0, &wf_ci_i1);
+   if (wf_ci_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_ci_i0, CP_ALWAYS_ON_COUNTER(CHIP)); }
    trace_start_copy_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
                           dst_image->vk.format);
 
@@ -3681,6 +3940,7 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
    }
 
    trace_end_copy_image(&cmd->trace, &cmd->cs);
+   if (wf_ci_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_ci_i1, CP_ALWAYS_ON_COUNTER(CHIP)); }
 }
 TU_GENX(tu_CmdCopyImage2);
 
@@ -3872,6 +4132,107 @@ tu_TransitionImageLayoutEXT(VkDevice device,
 }
 
 template <chip CHIP>
+static struct tu_cs *
+cs_buf_op_setup(struct tu_cmd_buffer *cmd, enum global_shader sh_id)
+{
+   bool use_lpac = cmd->lpac_active && !cmd->lpac_sealed && pons_lpac_route_copy();
+   if (__builtin_expect(PONS_FUSE_WATCH(cmd), 0))
+      pons_lpac_trace(cmd, use_lpac ? "C" : "c");
+   if (!use_lpac && !cmd->lpac_sealed)
+      tu_lpac_seal(cmd);
+   struct tu_cs *cs = use_lpac ? tu_lpac_acquire_cs(cmd) : &cmd->cs;
+   const struct ir3_shader_variant *v = cmd->device->global_shader_variants[sh_id];
+   uint64_t va = cmd->device->global_shader_va[sh_id];
+
+   if (!use_lpac) {
+      cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
+      tu_emit_cache_flush<CHIP>(cmd);
+   } else {
+      tu_lpac_emit_flushes(cmd, cs);
+      cmd->lpac_bound_shader = NULL;
+      cmd->lpac_copy_ops++;
+   }
+   cmd->state.cs_buf_uche_dirty = true;
+   tu_cs_emit_pkt7(cs, CP_SET_MARKER, 1);
+   if (CHIP >= A8XX) {
+      tu_cs_emit(cs, A8XX_CP_SET_MARKER_0_MODE(RM6_COMPUTE));
+   } else {
+      tu_cs_emit(cs, A6XX_CP_SET_MARKER_0_MODE(RM6_COMPUTE));
+   }
+   tu_emit_global_cs_config<CHIP>(cs, v, va);
+
+   if (CHIP >= A7XX) {
+      enum a6xx_threadsize thrsz = v->info.double_threadsize ? THREAD128 : THREAD64;
+      enum a6xx_threadsize thrsz_cs =
+         cmd->device->physical_device->info->props.supports_double_threadsize ? thrsz : THREAD128;
+      tu_cs_emit_regs(cs, SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0),
+                                         .threadsize = thrsz_cs,
+                                         .workgrouprastorderzfirsten = false,
+                                         .wgtilewidth = 4, .wgtileheight = 1));
+   }
+
+   cmd->state.cs_pipeline_dirty = true;
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   return cs;
+}
+
+template <chip CHIP>
+static void
+cs_buf_op_dispatch(struct tu_cmd_buffer *cmd, struct tu_cs *cs, const uint32_t *consts,
+                   uint32_t consts_vec4, uint32_t ngroups)
+{
+   tu6_emit_blit_consts_load(cmd, cs, CP_LOAD_STATE6_FRAG, SB6_CS_SHADER,
+                             0, consts, consts_vec4);
+   tu_cs_emit_regs(cs,
+                   SP_CS_NDRANGE_0(CHIP, .kerneldim = 3,
+                                         .localsizex = 63,
+                                         .localsizey = 0,
+                                         .localsizez = 0),
+                   SP_CS_NDRANGE_1(CHIP, .globalsize_x = 64u * ngroups),
+                   SP_CS_NDRANGE_2(CHIP, .globaloff_x = 0),
+                   SP_CS_NDRANGE_3(CHIP, .globalsize_y = 1),
+                   SP_CS_NDRANGE_4(CHIP, .globaloff_y = 0),
+                   SP_CS_NDRANGE_5(CHIP, .globalsize_z = 1),
+                   SP_CS_NDRANGE_6(CHIP, .globaloff_z = 0));
+   if (CHIP >= A7XX) {
+      tu_cs_emit_regs(cs,
+                      SP_CS_NDRANGE_7(CHIP, .localsizex = 63,
+                                            .localsizey = 0,
+                                            .localsizez = 0));
+   }
+   tu_cs_emit_pkt7(cs, CP_EXEC_CS, 4);
+   tu_cs_emit(cs, 0x00000000);
+   tu_cs_emit(cs, CP_EXEC_CS_1_NGROUPS_X(ngroups));
+   tu_cs_emit(cs, CP_EXEC_CS_2_NGROUPS_Y(1));
+   tu_cs_emit(cs, CP_EXEC_CS_3_NGROUPS_Z(1));
+   cmd->state.total_dispatches++;
+}
+
+template <chip CHIP>
+static void
+cs_copy_buffer_region(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                      uint64_t dst_va, uint64_t src_va,
+                      uint64_t size, uint32_t block_size)
+{
+   uint64_t blocks = size / block_size;
+   const uint32_t max_blocks = 65535u * 64u;
+   while (blocks > 0) {
+      uint32_t chunk = (uint32_t)MIN2(blocks, (uint64_t)max_blocks);
+      uint32_t ngroups = DIV_ROUND_UP(chunk, 64u);
+      uint32_t consts[8] = {
+         (uint32_t)src_va, (uint32_t)(src_va >> 32),
+         (uint32_t)dst_va, (uint32_t)(dst_va >> 32),
+         chunk, 0, 0, 0
+      };
+      cs_buf_op_dispatch<CHIP>(cmd, cs, consts, 2, ngroups);
+      uint64_t bytes = (uint64_t)chunk * block_size;
+      src_va += bytes;
+      dst_va += bytes;
+      blocks -= chunk;
+   }
+}
+
+template <chip CHIP>
 static void
 copy_buffer(struct tu_cmd_buffer *cmd,
             uint64_t dst_va,
@@ -3883,6 +4244,7 @@ copy_buffer(struct tu_cmd_buffer *cmd,
    const struct blit_ops *ops = &r2d_ops<CHIP>;
    struct tu_cs *cs = &cmd->cs;
    uint64_t blocks = size / block_size;
+   cmd->state.buf_transfer_ccu_dirty = true;
    enum pipe_format format;
 
    switch (block_size) {
@@ -3930,6 +4292,13 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferInfo->srcBuffer);
    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyBufferInfo->dstBuffer);
 
+   uint32_t wf_cb_sz = 0;
+   for (unsigned ri = 0; ri < pCopyBufferInfo->regionCount; ++ri) wf_cb_sz += (uint32_t)pCopyBufferInfo->pRegions[ri].size;
+   uint32_t wf_cb_bucket = wf_cb_sz < 4096 ? 4096 : (wf_cb_sz < 65536 ? 65536 : (wf_cb_sz < 1048576 ? 1048576 : 4194304));
+   uint64_t wf_cb_i0 = 0, wf_cb_i1 = 0;
+   bool wf_cb_t = __builtin_expect(pons_wf_enabled(), 0) && !cmd->state.wf_in_rp &&
+      pons_wf_alloc(cmd->device, PONS_WF_COPY_BUF_CS, wf_cb_bucket, 0, &wf_cb_i0, &wf_cb_i1);
+   if (wf_cb_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_cb_i0, CP_ALWAYS_ON_COUNTER(CHIP)); }
    trace_start_copy_buffer(&cmd->trace, &cmd->cs, cmd);
 
    /* Choose the largest common block size for all copy regions
@@ -3952,6 +4321,27 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
       block_size = MIN2(block_size, region_block_size);
    }
 
+   if (CHIP >= A7XX && block_size >= 4 && pons_cs_copy_buf_enabled()) {
+      uint32_t total_size = 0;
+      enum global_shader sh_id =
+         (block_size == 16) ? GLOBAL_SH_CS_COPY_BUF_16 : GLOBAL_SH_CS_COPY_BUF_4;
+      struct tu_cs *op_cs = cs_buf_op_setup<CHIP>(cmd, sh_id);
+      for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
+         const VkBufferCopy2 *region = &pCopyBufferInfo->pRegions[i];
+         if (!region->size) continue;
+         total_size += region->size;
+         cs_copy_buffer_region<CHIP>(cmd, op_cs,
+                                     vk_buffer_address(&dst_buffer->vk, region->dstOffset),
+                                     vk_buffer_address(&src_buffer->vk, region->srcOffset),
+                                     region->size, block_size);
+      }
+      pons_r2d_audit_add(PONS_R2D_COPY_BUF_CS, total_size);
+      if (wf_cb_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_cb_i1, CP_ALWAYS_ON_COUNTER(CHIP)); }
+      trace_end_copy_buffer(&cmd->trace, &cmd->cs, total_size, false);
+      return;
+   }
+
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    bool unaligned_store = false;
    uint32_t total_size = 0;
    for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
@@ -3999,6 +4389,16 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
 
    bool unaligned_store = false;
    memcpy(tmp.map, pData, dataSize);
+   if (CHIP >= A7XX && block_size >= 4 && pons_cs_copy_buf_enabled()) {
+      enum global_shader sh_id =
+         (block_size == 16) ? GLOBAL_SH_CS_COPY_BUF_16 : GLOBAL_SH_CS_COPY_BUF_4;
+      struct tu_cs *op_cs = cs_buf_op_setup<CHIP>(cmd, sh_id);
+      cs_copy_buffer_region<CHIP>(cmd, op_cs, vk_buffer_address(&buffer->vk, dstOffset),
+                                  tmp.iova, dataSize, block_size);
+      trace_end_update_buffer(&cmd->trace, &cmd->cs, dataSize, false);
+      return;
+   }
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    copy_buffer<CHIP>(cmd, vk_buffer_address(&buffer->vk, dstOffset),
                      tmp.iova, dataSize, block_size, &unaligned_store);
 
@@ -4023,6 +4423,29 @@ tu_cmd_fill_buffer(VkCommandBuffer commandBuffer,
 
    uint32_t blocks = fillSize / 4;
 
+   if (CHIP >= A7XX && pons_cs_copy_buf_enabled() && !(dstAddr & 3)) {
+      if (blocks > 0) {
+         struct tu_cs *op_cs = cs_buf_op_setup<CHIP>(cmd, GLOBAL_SH_CS_FILL_BUF_4);
+         uint64_t rem = blocks;
+         uint64_t va = dstAddr;
+         const uint32_t max_blocks = 65535u * 64u;
+         while (rem > 0) {
+            uint32_t chunk = (uint32_t)MIN2(rem, (uint64_t)max_blocks);
+            uint32_t ngroups = DIV_ROUND_UP(chunk, 64u);
+            uint32_t consts[4] = {
+               (uint32_t)va, (uint32_t)(va >> 32), chunk, data
+            };
+            cs_buf_op_dispatch<CHIP>(cmd, op_cs, consts, 1, ngroups);
+            va += (uint64_t)chunk * 4u;
+            rem -= chunk;
+         }
+      }
+      trace_end_fill_buffer(&cmd->trace, &cmd->cs, fillSize, false);
+      return;
+   }
+
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   cmd->state.buf_transfer_ccu_dirty = true;
    bool unaligned_store = false;
    handle_buffer_unaligned_store<CHIP>(cmd, dstAddr, fillSize, &unaligned_store);
 
@@ -4103,8 +4526,11 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
                     const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, src_image, pResolveImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pResolveImageInfo->dstImage);
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+      pons_rt_xfer(cmd, "RESOLVE", src_image, dst_image);
    struct tu_cs *cs = &cmd->cs;
 
    trace_start_resolve_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
@@ -4491,8 +4917,16 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
                       const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, image, image_h);
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+      pons_rt_xfer(cmd, "CLEAR_COLOR", NULL, image);
 
+   pons_r2d_audit_add(PONS_R2D_CLEAR_COLOR, (uint64_t)image->vk.extent.width * image->vk.extent.height);
+   uint64_t wf_cc_i0 = 0, wf_cc_i1 = 0;
+   bool wf_cc_t = __builtin_expect(pons_wf_enabled(), 0) && !cmd->state.wf_in_rp &&
+      pons_wf_alloc(cmd->device, PONS_WF_CLEAR_COLOR, (image->vk.extent.width << 16) | image->vk.extent.height, image->vk.format, &wf_cc_i0, &wf_cc_i1);
+   if (wf_cc_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_cc_i0, CP_ALWAYS_ON_COUNTER(CHIP)); }
    trace_start_clear_color_image(&cmd->trace, &cmd->cs, cmd, image->vk.format);
 
    bool use_generic_clear = use_generic_clear_for_image_clear(cmd, image);
@@ -4521,6 +4955,7 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
    }
 
    trace_end_clear_color_image(&cmd->trace, &cmd->cs);
+   if (wf_cc_t) { tu_cs_emit_wfi(&cmd->cs); cmd->cs.reg_to_mem(wf_cc_i1, CP_ALWAYS_ON_COUNTER(CHIP)); }
 }
 TU_GENX(tu_CmdClearColorImage);
 
@@ -4534,7 +4969,10 @@ tu_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
                              const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, image, image_h);
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+      pons_rt_xfer(cmd, "CLEAR_DS", NULL, image);
 
    trace_start_clear_depth_stencil_image(&cmd->trace, &cmd->cs, cmd,
                                          image->vk.format);

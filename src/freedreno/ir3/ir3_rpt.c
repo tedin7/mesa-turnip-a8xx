@@ -1,3 +1,4 @@
+#include "ir3_compiler.h"
 /*
  * Copyright 2024 Igalia S.L.
  * SPDX-License-Identifier: MIT
@@ -34,14 +35,35 @@ ir3_supports_vectorized_nir_op(nir_op op)
 uint8_t
 ir3_nir_vectorize_filter(const nir_instr *instr, const void *data)
 {
+   static int s_rpt_opt = -1;
+   if (s_rpt_opt < 0) {
+      const char *v = getenv("TU_RPT_OPT");
+      s_rpt_opt = (v && v[0] >= '1' && v[0] <= '7') ? (v[0] - '0') : 0;
+   }
+   int eff_rpt = pons_occ_rescue_pass ? 5 : s_rpt_opt;
+   if (eff_rpt == 2)
+      return 0;
+
    if (instr->type == nir_instr_type_phi)
-      return 4;
+      return (eff_rpt == 3 || eff_rpt == 4) ? 0 : 4;
    if (instr->type != nir_instr_type_alu)
       return 0;
 
    struct nir_alu_instr *alu = nir_instr_as_alu(instr);
 
    if (alu->def.bit_size == 64)
+      return 0;
+   bool rpt_active = (eff_rpt != 7) || (data != NULL);
+   if (rpt_active && eff_rpt >= 1 && (alu->op == nir_op_fneg || alu->op == nir_op_fabs))
+      return 0;
+   if (rpt_active && eff_rpt >= 5 && (alu->op == nir_op_f2f32 || alu->op == nir_op_icsel_eqz ||
+                          alu->op == nir_op_bcsel || alu->op == nir_op_f2f16 ||
+                          alu->op == nir_op_f2f16_rtne || alu->op == nir_op_f2f16_rtz ||
+                          alu->op == nir_op_frsq || alu->op == nir_op_fsqrt ||
+                          alu->op == nir_op_flog2 || alu->op == nir_op_fexp2))
+      return 0;
+   if ((eff_rpt == 4 || eff_rpt == 6) &&
+       (alu->op == nir_op_fadd || alu->op == nir_op_fsub || alu->op == nir_op_iadd))
       return 0;
    if (!ir3_supports_vectorized_nir_op(alu->op))
       return 0;

@@ -29,6 +29,9 @@ tu_CreateBuffer(VkDevice _device,
    if (buffer == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT)
+      p_atomic_set(&device->has_sparse_aliased_resource, true);
+
    if (pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
       struct tu_instance *instance = device->physical_device->instance;
       BITMASK_ENUM(tu_sparse_vma_flags) flags = 0;

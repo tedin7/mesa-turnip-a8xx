@@ -229,6 +229,15 @@ struct tu_pipeline
    struct tu_bandwidth bandwidth;
    struct tu_disable_fs disable_fs;
 
+   /* PONS v129 C2h: what this pipeline's static TU_DYNAMIC_STATE_BLEND draw
+    * state encodes for attachment 0 (valid when set_state_mask has it).
+    * Turnip keeps static blend state out of cmd->vk.dynamic_graphics_state,
+    * so the C2/C4 fusion guards read it from here (pons_fuse_get_blend). */
+   struct {
+      bool valid, logic_op_enable, blend_enable0, alpha_to_coverage;
+      uint8_t attachment_count, color_write_enables, write_mask0;
+   } pons_blend;
+
    void *executables_mem_ctx;
    /* tu_pipeline_executable */
    struct util_dynarray executables;
@@ -333,5 +342,12 @@ tu_fill_render_pass_state(struct vk_render_pass_state *rp,
                           struct vk_multiview_state *mv,
                           const struct tu_render_pass *pass,
                           const struct tu_subpass *subpass);
+
+/* PONS v122 C1: program state of a pipeline whose FS was swapped for the
+ * fused CAS+tonemap variant (built lazily, cached on the tonemap FS). */
+template <chip CHIP>
+void
+pons_c1_emit_program_state(struct tu_cs *sub_cs, struct tu_program_state *prog,
+                           struct tu_shader **shaders);
 
 #endif /* TU_PIPELINE_H */

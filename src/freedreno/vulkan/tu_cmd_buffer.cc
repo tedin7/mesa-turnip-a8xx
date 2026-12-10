@@ -8,6 +8,7 @@
  */
 
 #include "tu_cmd_buffer.h"
+#include "tu_queue.h"
 
 #include "vk_common_entrypoints.h"
 #include "vk_log.h"
@@ -414,6 +415,435 @@ tu_emit_rt_workaround(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    tu_cs_emit(cs, A6XX_CP_SET_MARKER_0_RT_WA_END);
 }
 
+namespace {
+struct PonsBarrierAudit {
+   uint64_t calls;
+   uint64_t wfi;
+   uint64_t wait_me;
+   uint64_t wait_mem;
+   uint64_t uche_clean;
+   uint64_t uche_inval;
+   uint64_t cche_inval;
+   uint64_t ccu_clean_c;
+   uint64_t ccu_inval_c;
+   uint64_t ccu_clean_d;
+   uint64_t ccu_inval_d;
+   uint64_t bindless_inval;
+   uint64_t blit_clean;
+   uint64_t subpass_fence;
+   uint32_t mask_keys[16];
+   uint64_t mask_cnts[16];
+};
+static PonsBarrierAudit g_ba = {};
+static void pons_ba_dump(void) {
+   FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/barrier_audit.log", "w");
+   if (!f) return;
+   fprintf(f, "calls=%llu wfi=%llu wait_me=%llu wait_mem=%llu uche_clean=%llu uche_inval=%llu cche_inval=%llu ccu_cc=%llu ccu_ic=%llu ccu_cd=%llu ccu_id=%llu bindless=%llu blit_c=%llu subpass=%llu\n",
+           (unsigned long long)g_ba.calls, (unsigned long long)g_ba.wfi,
+           (unsigned long long)g_ba.wait_me, (unsigned long long)g_ba.wait_mem,
+           (unsigned long long)g_ba.uche_clean, (unsigned long long)g_ba.uche_inval,
+           (unsigned long long)g_ba.cche_inval, (unsigned long long)g_ba.ccu_clean_c,
+           (unsigned long long)g_ba.ccu_inval_c, (unsigned long long)g_ba.ccu_clean_d,
+           (unsigned long long)g_ba.ccu_inval_d, (unsigned long long)g_ba.bindless_inval,
+           (unsigned long long)g_ba.blit_clean, (unsigned long long)g_ba.subpass_fence);
+   for (int i = 0; i < 16; i++) {
+      if (g_ba.mask_cnts[i])
+         fprintf(f, "  mask=0x%08x cnt=%llu\n", g_ba.mask_keys[i], (unsigned long long)g_ba.mask_cnts[i]);
+   }
+   fclose(f);
+}
+static inline void pons_ba_record(uint32_t m) {
+   static int s_ba = -1;
+   if (__builtin_expect(s_ba < 0, 0)) {
+      const char *v = getenv("TU_BARRIER_AUDIT");
+      s_ba = (v && v[0] >= '1' && v[0] <= '2') ? (v[0] - '0') : 0;
+      if (s_ba) atexit(pons_ba_dump);
+   }
+   if (__builtin_expect(!s_ba || !m, 1)) return;
+   uint64_t n = __sync_add_and_fetch(&g_ba.calls, 1);
+   if (m & TU_CMD_FLAG_WAIT_FOR_IDLE) __sync_fetch_and_add(&g_ba.wfi, 1);
+   if (m & TU_CMD_FLAG_WAIT_FOR_ME) __sync_fetch_and_add(&g_ba.wait_me, 1);
+   if (m & TU_CMD_FLAG_WAIT_MEM_WRITES) __sync_fetch_and_add(&g_ba.wait_mem, 1);
+   if (m & TU_CMD_FLAG_CACHE_CLEAN) __sync_fetch_and_add(&g_ba.uche_clean, 1);
+   if (m & TU_CMD_FLAG_CACHE_INVALIDATE) __sync_fetch_and_add(&g_ba.uche_inval, 1);
+   if (m & TU_CMD_FLAG_CCHE_INVALIDATE) __sync_fetch_and_add(&g_ba.cche_inval, 1);
+   if (m & TU_CMD_FLAG_CCU_CLEAN_COLOR) __sync_fetch_and_add(&g_ba.ccu_clean_c, 1);
+   if (m & TU_CMD_FLAG_CCU_INVALIDATE_COLOR) __sync_fetch_and_add(&g_ba.ccu_inval_c, 1);
+   if (m & TU_CMD_FLAG_CCU_CLEAN_DEPTH) __sync_fetch_and_add(&g_ba.ccu_clean_d, 1);
+   if (m & TU_CMD_FLAG_CCU_INVALIDATE_DEPTH) __sync_fetch_and_add(&g_ba.ccu_inval_d, 1);
+   if (m & TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE) __sync_fetch_and_add(&g_ba.bindless_inval, 1);
+   if (m & TU_CMD_FLAG_BLIT_CACHE_CLEAN) __sync_fetch_and_add(&g_ba.blit_clean, 1);
+   if (m & TU_CMD_FLAG_SUBPASS_SLICE_FENCE) __sync_fetch_and_add(&g_ba.subpass_fence, 1);
+   for (int i = 0; i < 16; i++) {
+      if (g_ba.mask_keys[i] == m) { __sync_fetch_and_add(&g_ba.mask_cnts[i], 1); break; }
+      if (g_ba.mask_keys[i] == 0) {
+         if (__sync_bool_compare_and_swap(&g_ba.mask_keys[i], 0, m)) {
+            __sync_fetch_and_add(&g_ba.mask_cnts[i], 1);
+            break;
+         }
+         if (g_ba.mask_keys[i] == m) { __sync_fetch_and_add(&g_ba.mask_cnts[i], 1); break; }
+      }
+   }
+   if ((n & 4095u) == 0) pons_ba_dump();
+   if (s_ba >= 2 && (n & 16383u) == 0u) {
+      fprintf(stderr, "[TU_BARRIER_AUDIT] calls=%llu wfi=%llu me=%llu uche_c=%llu uche_i=%llu cche_i=%llu ccu_cc=%llu ccu_ic=%llu ccu_cd=%llu ccu_id=%llu subpass=%llu\n",
+              (unsigned long long)g_ba.calls, (unsigned long long)g_ba.wfi, (unsigned long long)g_ba.wait_me,
+              (unsigned long long)g_ba.uche_clean, (unsigned long long)g_ba.uche_inval, (unsigned long long)g_ba.cche_inval,
+              (unsigned long long)g_ba.ccu_clean_c, (unsigned long long)g_ba.ccu_inval_c,
+              (unsigned long long)g_ba.ccu_clean_d, (unsigned long long)g_ba.ccu_inval_d,
+              (unsigned long long)g_ba.subpass_fence);
+      fflush(stderr);
+   }
+}
+
+
+struct pons_bt_entry {
+   uint64_t src_stage, dst_stage;
+   uint32_t src_flags, dst_flags, flush_bits;
+   uint8_t in_rp, gmem;
+   uint64_t cnt;
+};
+static struct pons_bt_entry g_bt[32];
+static uint64_t g_bt_tot = 0;
+static void pons_bt_dump(void) {
+   FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/barrier_tuples.log", "w");
+   if (!f) return;
+   fprintf(f, "tot=%llu\n", (unsigned long long)g_bt_tot);
+   for (int i = 0; i < 32; i++) {
+      if (g_bt[i].cnt) {
+         fprintf(f, "cnt=%6llu rp=%u gmem=%u srcSt=0x%08llx dstSt=0x%08llx srcFl=0x%06x dstFl=0x%06x flush=0x%08x\n",
+                 (unsigned long long)g_bt[i].cnt, g_bt[i].in_rp, g_bt[i].gmem,
+                 (unsigned long long)g_bt[i].src_stage, (unsigned long long)g_bt[i].dst_stage,
+                 g_bt[i].src_flags, g_bt[i].dst_flags, g_bt[i].flush_bits);
+      }
+   }
+   fclose(f);
+}
+static inline void pons_bt_record(uint64_t ss, uint64_t ds, uint32_t sf, uint32_t df, uint32_t fb, bool in_rp, bool gmem) {
+   static int s_bt = -1;
+   if (__builtin_expect(s_bt < 0, 0)) {
+      const char *v = getenv("TU_BARRIER_AUDIT");
+      s_bt = (v && v[0] == '3') ? 1 : 0;
+      if (s_bt) atexit(pons_bt_dump);
+   }
+   if (__builtin_expect(!s_bt, 1)) return;
+   uint64_t n = __sync_add_and_fetch(&g_bt_tot, 1);
+   for (int i = 0; i < 32; i++) {
+      if (g_bt[i].cnt && g_bt[i].src_stage == ss && g_bt[i].dst_stage == ds &&
+          g_bt[i].src_flags == sf && g_bt[i].dst_flags == df &&
+          g_bt[i].in_rp == (uint8_t)in_rp && g_bt[i].gmem == (uint8_t)gmem) {
+         __sync_fetch_and_add(&g_bt[i].cnt, 1);
+         g_bt[i].flush_bits |= fb;
+         break;
+      }
+      if (g_bt[i].cnt == 0) {
+         if (__sync_bool_compare_and_swap(&g_bt[i].cnt, 0, 1)) {
+            g_bt[i].src_stage = ss; g_bt[i].dst_stage = ds;
+            g_bt[i].src_flags = sf; g_bt[i].dst_flags = df;
+            g_bt[i].flush_bits = fb; g_bt[i].in_rp = (uint8_t)in_rp; g_bt[i].gmem = (uint8_t)g_bt[i].gmem;
+            g_bt[i].gmem = (uint8_t)gmem;
+            break;
+         }
+      }
+   }
+   if ((n & 4095u) == 0) pons_bt_dump();
+}
+
+static inline int pons_vb_fast_enabled(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_VB_FAST");
+      s_v = (e && e[0] == '1') ? 1 : 0;
+   }
+   return s_v;
+}
+static inline int pons_desc_fast_enabled(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_DESC_FAST");
+      s_v = (e && e[0] >= '1' && e[0] <= '2') ? (e[0] - '0') : 0;
+   }
+   return s_v;
+}
+static inline int pons_fast_stats_enabled(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_FAST_STATS");
+      s_v = (e && e[0] == '1') ? 1 : 0;
+   }
+   return s_v;
+}
+static uint64_t g_pons_vb_tot = 0, g_pons_vb_skip = 0, g_pons_desc_tot = 0, g_pons_desc_skip = 0;
+} // anonymous namespace
+
+static uint64_t g_pons_r2d_cnt[PONS_R2D_OP_COUNT];
+static uint64_t g_pons_r2d_amt[PONS_R2D_OP_COUNT];
+static const char *const g_pons_r2d_names[PONS_R2D_OP_COUNT] = {
+   "CopyImage", "ClearColorImage", "ClearDepthImage", "CopyBufToImg", "CopyImgToBuf",
+   "BlitImage", "ResolveImage", "CopyBuf_CS", "CopyBuf_R2D", "FillBuf_CS", "FillBuf_R2D",
+   "r2d_run", "r3d_run", "QueueSubmit", "EndCmdBuf"
+};
+static void pons_r2d_audit_dump(void) {
+   FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/r2d_audit.log", "w");
+   if (!f) return;
+   for (int i = 0; i < PONS_R2D_OP_COUNT; i++)
+      fprintf(f, "%-16s cnt=%8llu  amt=%12llu\n", g_pons_r2d_names[i],
+              (unsigned long long)g_pons_r2d_cnt[i], (unsigned long long)g_pons_r2d_amt[i]);
+   fclose(f);
+}
+void pons_r2d_audit_add(enum pons_r2d_op op, uint64_t amt) {
+   static int s_en = -1;
+   if (__builtin_expect(s_en < 0, 0)) {
+      const char *v = getenv("TU_R2D_AUDIT");
+      s_en = (v && v[0] == '1') ? 1 : 0;
+      if (s_en) atexit(pons_r2d_audit_dump);
+   }
+   if (__builtin_expect(!s_en, 1)) return;
+   uint64_t c = __sync_add_and_fetch(&g_pons_r2d_cnt[op], 1);
+   if (amt) __sync_fetch_and_add(&g_pons_r2d_amt[op], amt);
+   if (op == PONS_R2D_SUBMIT && (c & 255u) == 0u)
+      pons_r2d_audit_dump();
+}
+
+struct PonsWfMeta {
+   uint32_t tag;
+   uint32_t aux;
+   uint8_t op;
+   uint8_t pad[3];
+};
+struct PonsWfState {
+   pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+   struct tu_bo *bo = NULL;
+   uint64_t *ts = NULL;
+   PonsWfMeta *meta = NULL;
+   uint32_t cap = 262144;
+   uint32_t cursor = 0;
+   int enabled = -1;
+   volatile int in_battle = 0;
+   uint64_t battle_frames = 0;
+   uint64_t battle_submits = 0;
+   uint64_t c1d0_cnt[32];
+   char c1d0_name[32][32];
+};
+static PonsWfState g_wf;
+
+static const char *const g_wf_names[PONS_WF_OP_COUNT] = {
+   "CMDBUF", "RENDER_PASS", "DISPATCH", "COPY_IMG", "BLIT_IMG",
+   "CLEAR_COLOR", "COPY_BUF2IMG", "COPY_IMG2BUF", "COPY_BUF_CS",
+   "LRZ_CLEAR", "BARRIER", "END_FLUSH"
+};
+
+bool pons_wf_enabled(void) {
+   if (__builtin_expect(g_wf.enabled < 0, 0)) {
+      const char *v = getenv("TU_WF_PROFILE");
+      g_wf.enabled = (v && v[0] == 49) ? 1 : 0;
+   }
+   return g_wf.enabled == 1;
+}
+
+static void pons_wf_dump(void);
+void pons_wf_mark_battle_frame(void) {
+   if (!pons_wf_enabled()) return;
+   g_wf.in_battle = 1;
+   uint64_t bf = __sync_add_and_fetch(&g_wf.battle_frames, 1);
+   if (bf >= 10 && (bf % 25u) == 0u)
+      pons_wf_dump();
+}
+
+void pons_wf_note_c1d0_fs(const char *fs_name) {
+   if (!pons_wf_enabled() || !g_wf.in_battle || !fs_name) return;
+   for (int i = 0; i < 32; i++) {
+      if (g_wf.c1d0_name[i][0] == 0) {
+         pthread_mutex_lock(&g_wf.mtx);
+         if (g_wf.c1d0_name[i][0] == 0)
+            snprintf(g_wf.c1d0_name[i], sizeof(g_wf.c1d0_name[i]), "%.28s", fs_name);
+         pthread_mutex_unlock(&g_wf.mtx);
+      }
+      if (strncmp(g_wf.c1d0_name[i], fs_name, 28) == 0) {
+         __sync_fetch_and_add(&g_wf.c1d0_cnt[i], 1);
+         return;
+      }
+   }
+}
+
+static void pons_wf_dump(void) {
+   if (!g_wf.bo || !g_wf.ts || !g_wf.meta) return;
+   pthread_mutex_lock(&g_wf.mtx);
+   uint32_t n = g_wf.cursor < g_wf.cap ? g_wf.cursor : g_wf.cap;
+   uint64_t op_ticks[PONS_WF_OP_COUNT] = {0};
+   uint64_t op_cnt[PONS_WF_OP_COUNT] = {0};
+   std::vector<std::pair<uint64_t, uint64_t>> cmd_iv;
+   std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> detail;
+   for (uint32_t i = 0; i < n; i++) {
+      uint64_t t0 = __atomic_load_n(&g_wf.ts[2u * i], __ATOMIC_RELAXED);
+      uint64_t t1 = __atomic_load_n(&g_wf.ts[2u * i + 1u], __ATOMIC_RELAXED);
+      if (!t0 || !t1 || t1 < t0 || (t1 - t0) > 19200000ull * 2ull) continue;
+      uint8_t op = g_wf.meta[i].op;
+      if (op >= PONS_WF_OP_COUNT) continue;
+      op_ticks[op] += (t1 - t0);
+      op_cnt[op]++;
+      if (op == PONS_WF_CMDBUF)
+         cmd_iv.push_back({t0, t1});
+      if (op >= PONS_WF_COPY_IMG && op <= PONS_WF_COPY_BUF_CS) {
+         uint64_t k = ((uint64_t)op << 56) | ((uint64_t)(g_wf.meta[i].aux & 0xffffu) << 32) | g_wf.meta[i].tag;
+         auto &d = detail[k];
+         d.first += (t1 - t0);
+         d.second++;
+      }
+   }
+   std::sort(cmd_iv.begin(), cmd_iv.end());
+   uint64_t wall_ticks = 0, gap_ticks = 0, busy_union_ticks = 0, gap_cnt = 0;
+   if (!cmd_iv.empty()) {
+      uint64_t cur_s = cmd_iv[0].first, cur_e = cmd_iv[0].second;
+      wall_ticks = cmd_iv.back().second > cur_s ? (cmd_iv.back().second - cur_s) : 0;
+      for (size_t i = 1; i < cmd_iv.size(); i++) {
+         if (cmd_iv[i].first > cur_e) {
+            busy_union_ticks += (cur_e - cur_s);
+            uint64_t g = cmd_iv[i].first - cur_e;
+            if (g < 19200000ull) { gap_ticks += g; gap_cnt++; }
+            cur_s = cmd_iv[i].first;
+            cur_e = cmd_iv[i].second;
+         } else if (cmd_iv[i].second > cur_e) {
+            cur_e = cmd_iv[i].second;
+         }
+      }
+      busy_union_ticks += (cur_e - cur_s);
+   }
+   double bf = g_wf.battle_frames > 0 ? (double)g_wf.battle_frames : 1.0;
+   FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/gpu_waterfall.log", "w");
+   if (f) {
+      fprintf(f, "=== PONS BATTLE GPU WATERFALL (battle_frames=%llu, slots=%u/%u, battle_submits=%llu [%.2f/fr]) ===\n",
+              (unsigned long long)g_wf.battle_frames, n, g_wf.cap,
+              (unsigned long long)g_wf.battle_submits, (double)g_wf.battle_submits / bf);
+      fprintf(f, "WALL_SPAN_MS:   %8.2f ms/fr (total %.1f ms)\n", (wall_ticks / 19200.0) / bf, wall_ticks / 19200.0);
+      fprintf(f, "CMDBUF_BUSY_MS: %8.2f ms/fr (union %.2f ms/fr)\n", (op_ticks[PONS_WF_CMDBUF] / 19200.0) / bf, (busy_union_ticks / 19200.0) / bf);
+      fprintf(f, "INTER_CMD_GAP:  %8.2f ms/fr (gaps=%llu, avg=%.1f us)\n",
+              (gap_ticks / 19200.0) / bf, (unsigned long long)gap_cnt, gap_cnt ? (gap_ticks / 19.2) / gap_cnt : 0.0);
+      fprintf(f, "--- BUCKETS (ms/battle_frame) ---\n");
+      double sum_sub = 0.0;
+      for (int i = 0; i < PONS_WF_OP_COUNT; i++) {
+         double ms_fr = (op_ticks[i] / 19200.0) / bf;
+         double avg_us = op_cnt[i] ? (op_ticks[i] / 19.2) / op_cnt[i] : 0.0;
+         if (i >= PONS_WF_RENDER_PASS) sum_sub += ms_fr;
+         fprintf(f, "  %-14s %7.3f ms/fr | %7.2f calls/fr | avg=%8.1f us | cnt=%llu\n",
+                 g_wf_names[i], ms_fr, (double)op_cnt[i] / bf, avg_us, (unsigned long long)op_cnt[i]);
+      }
+      fprintf(f, "  SUM_INSIDE_CMD %7.3f ms/fr  (unaccounted_in_cmd=%.3f ms/fr)\n",
+              sum_sub, (op_ticks[PONS_WF_CMDBUF] / 19200.0) / bf - sum_sub);
+      fprintf(f, "--- TOP TRANSFER DETAILS (op, fmt, WxH or size) ---\n");
+      std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> dv(detail.begin(), detail.end());
+      std::sort(dv.begin(), dv.end(), [](const auto &a, const auto &b){ return a.second.first > b.second.first; });
+      for (size_t i = 0; i < dv.size() && i < 25; i++) {
+         uint64_t k = dv[i].first;
+         uint8_t op = (uint8_t)(k >> 56);
+         uint32_t fmt = (uint32_t)((k >> 32) & 0xffffu);
+         uint32_t tag = (uint32_t)(k & 0xffffffffu);
+         double ms_fr = (dv[i].second.first / 19200.0) / bf;
+         uint64_t cnt = dv[i].second.second;
+         if (op == PONS_WF_COPY_BUF_CS)
+            fprintf(f, "  %-12s size=%9u B       | %7.3f ms/fr | %6.2f/fr | avg=%7.1f us | cnt=%llu\n",
+                    g_wf_names[op], tag, ms_fr, (double)cnt / bf, (dv[i].second.first / 19.2) / cnt, (unsigned long long)cnt);
+         else
+            fprintf(f, "  %-12s %4ux%-4u fmt=%3u | %7.3f ms/fr | %6.2f/fr | avg=%7.1f us | cnt=%llu\n",
+                    g_wf_names[op], tag >> 16, tag & 0xffffu, fmt, ms_fr, (double)cnt / bf, (dv[i].second.first / 19.2) / cnt, (unsigned long long)cnt);
+      }
+      fprintf(f, "--- FS SHADERS DRAWN IN 3392x2400 c1_d0 PASSES ---\n");
+      for (int i = 0; i < 32; i++) {
+         if (g_wf.c1d0_name[i][0])
+            fprintf(f, "  %-28s draws=%llu (%.2f/fr)\n", g_wf.c1d0_name[i],
+                    (unsigned long long)g_wf.c1d0_cnt[i], (double)g_wf.c1d0_cnt[i] / bf);
+      }
+      fclose(f);
+   }
+   /* PONS v120: TU_WF_TIMELINE=1 -> per-slot Gantt (record order, last 6000
+    * GPU-completed slots).  BARRIER/END_FLUSH tag = tu_cmd_flush_bits mask. */
+   {
+      static int s_wf_tl = -1;
+      if (__builtin_expect(s_wf_tl < 0, 0)) {
+         const char *tv = getenv("TU_WF_TIMELINE");
+         s_wf_tl = (tv && tv[0] == '1') ? 1 : 0;
+      }
+      if (s_wf_tl && n > 0) {
+         FILE *tf = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/gpu_waterfall_timeline.tsv", "w");
+         if (tf) {
+            fprintf(tf, "type\tidx\tt0\tt1\tdur_us\ttag\taux\n");
+            uint32_t start = (n > 6000u) ? (n - 6000u) : 0u;
+            for (uint32_t i = start; i < n; i++) {
+               uint64_t t0 = __atomic_load_n(&g_wf.ts[2u * i], __ATOMIC_RELAXED);
+               uint64_t t1 = __atomic_load_n(&g_wf.ts[2u * i + 1u], __ATOMIC_RELAXED);
+               if (!t0 || !t1 || t1 < t0 || (t1 - t0) > 19200000ull * 2ull) continue;
+               uint8_t op = g_wf.meta[i].op;
+               if (op >= PONS_WF_OP_COUNT) continue;
+               fprintf(tf, "%s\t%u\t%llu\t%llu\t%.2f\t0x%08x\t0x%08x\n",
+                       g_wf_names[op], i, (unsigned long long)t0, (unsigned long long)t1,
+                       (double)(t1 - t0) / 19.2, g_wf.meta[i].tag, g_wf.meta[i].aux);
+            }
+            fclose(tf);
+         }
+      }
+   }
+   pthread_mutex_unlock(&g_wf.mtx);
+}
+
+void pons_wf_note_submit(void) {
+   if (!pons_wf_enabled() || !g_wf.in_battle) return;
+   uint64_t c = __sync_add_and_fetch(&g_wf.battle_submits, 1);
+   if ((c & 127u) == 0u)
+      pons_wf_dump();
+}
+
+bool pons_wf_alloc(struct tu_device *dev, enum pons_wf_op op, uint32_t tag, uint32_t aux,
+                   uint64_t *out_iova0, uint64_t *out_iova1) {
+   if (!pons_wf_enabled() || !g_wf.in_battle) return false;
+   pthread_mutex_lock(&g_wf.mtx);
+   if (!g_wf.bo) {
+      if (tu_bo_init_new(dev, NULL, &g_wf.bo, (uint64_t)g_wf.cap * 16ull, TU_BO_ALLOC_NO_FLAGS, "pons_wf") == VK_SUCCESS &&
+          tu_bo_map(dev, g_wf.bo, NULL) == VK_SUCCESS) {
+         g_wf.ts = (uint64_t *)g_wf.bo->map;
+         memset(g_wf.ts, 0, (size_t)g_wf.cap * 16u);
+         g_wf.meta = (PonsWfMeta *)calloc(g_wf.cap, sizeof(PonsWfMeta));
+         atexit(pons_wf_dump);
+      } else {
+         g_wf.enabled = 0;
+         pthread_mutex_unlock(&g_wf.mtx);
+         return false;
+      }
+   }
+   if (g_wf.cursor >= g_wf.cap) {
+      pthread_mutex_unlock(&g_wf.mtx);
+      return false;
+   }
+   uint32_t slot = g_wf.cursor++;
+   g_wf.meta[slot].op = (uint8_t)op;
+   g_wf.meta[slot].tag = tag;
+   g_wf.meta[slot].aux = aux;
+   *out_iova0 = g_wf.bo->iova + (uint64_t)slot * 16ull;
+   *out_iova1 = g_wf.bo->iova + (uint64_t)slot * 16ull + 8ull;
+   pthread_mutex_unlock(&g_wf.mtx);
+   return true;
+}
+
+
+/* PONS v120: TU_CCHE_VIA_UCHE (default 0 = upstream behaviour).
+ * Gantt v118: CS->CS gaps behind a CCHE-only barrier (flush 0x2140, emitted as
+ * WFI + CP_CCHE_INVALIDATE) cost 7.7-14 us each (~58/frame, 0.53 ms/frame),
+ * the same CS->CS transition without barrier 0.6-0.9 us, and RP->CS gaps whose
+ * barrier invalidates via the CACHE_INVALIDATE event (0x216a) 2.2-3.2 us.
+ * 1 = use CACHE_INVALIDATE (UCHE, which also invalidates CCHE - an assumption
+ *     upstream already makes below) for flushes emitted into cmd->cs;
+ * 2 = also for in-renderpass (draw_cs) flushes.
+ */
+static inline int
+pons_cche_via_uche_mode(void)
+{
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_CCHE_VIA_UCHE");
+      s_v = (e && e[0] >= '0' && e[0] <= '2') ? (e[0] - '0') : 0;
+   }
+   return s_v;
+}
+
 template <chip CHIP>
 static void
 tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
@@ -422,6 +852,17 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
 {
    BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
    cache->flush_bits = 0;
+   pons_ba_record((uint32_t)flushes);
+   uint64_t wf_fl_iova0 = 0, wf_fl_iova1 = 0;
+   bool wf_fl_timed = false;
+   if (__builtin_expect(pons_wf_enabled(), 0) && flushes && cs == &cmd_buffer->cs &&
+       !cmd_buffer->state.wf_in_rp) {
+      enum pons_wf_op wop = cmd_buffer->state.wf_in_end_flush ? PONS_WF_END_FLUSH : PONS_WF_BARRIER;
+      if (pons_wf_alloc(cmd_buffer->device, wop, (uint32_t)flushes, 0, &wf_fl_iova0, &wf_fl_iova1)) {
+         cs->reg_to_mem(wf_fl_iova0, CP_ALWAYS_ON_COUNTER(CHIP));
+         wf_fl_timed = true;
+      }
+   }
 
    if (TU_DEBUG(FLUSHALL))
       flushes |= TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
@@ -437,8 +878,13 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
     * However it does seem to work for UCHE.
     */
    if (flushes & (TU_CMD_FLAG_CCU_CLEAN_COLOR |
-                  TU_CMD_FLAG_CCU_INVALIDATE_COLOR))
+                  TU_CMD_FLAG_CCU_INVALIDATE_COLOR)) {
       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_COLOR);
+      if (cs == &cmd_buffer->cs) {
+         cmd_buffer->state.transfer_ccu_dirty = false;
+         cmd_buffer->state.buf_transfer_ccu_dirty = false;
+      }
+   }
    if (flushes & (TU_CMD_FLAG_CCU_CLEAN_DEPTH |
                   TU_CMD_FLAG_CCU_INVALIDATE_DEPTH))
       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_DEPTH);
@@ -446,8 +892,11 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_INVALIDATE_COLOR);
    if (flushes & TU_CMD_FLAG_CCU_INVALIDATE_DEPTH)
       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_INVALIDATE_DEPTH);
-   if (flushes & TU_CMD_FLAG_CACHE_CLEAN)
+   if (flushes & TU_CMD_FLAG_CACHE_CLEAN) {
       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_CLEAN);
+      if (cs == &cmd_buffer->cs)
+         cmd_buffer->state.cs_buf_uche_dirty = false;
+   }
    if (flushes & TU_CMD_FLAG_CACHE_INVALIDATE)
       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_INVALIDATE);
    if (flushes & TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE) {
@@ -486,6 +935,21 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
        * via UCHE. This isn't necessary on A6XX, all writes should be visible implictly.
        */
       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CCU_CLEAN_BLIT_CACHE);
+   bool pons_emitted_cche_wfi = false;
+   if (CHIP >= A8XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
+       !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE) &&
+       __builtin_expect(pons_cche_via_uche_mode() != 0, 0) &&
+       (pons_cche_via_uche_mode() >= 2 || cs == &cmd_buffer->cs)) {
+      /* PONS v120: pipelined CACHE_INVALIDATE (UCHE+CCHE) instead of
+       * WFI + CP_CCHE_INVALIDATE.  It is ordered after all prior work by the
+       * pipeline, and we force the WFI after it (upstream emitted exactly one
+       * WFI on this path too, just before the CP packet), so later reads are
+       * ordered at least as strongly as before.  Marking CACHE_INVALIDATE in
+       * the local mask suppresses the CP_CCHE_INVALIDATE block below.
+       */
+      tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_INVALIDATE);
+      flushes |= TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_WAIT_FOR_IDLE;
+   }
    if (CHIP >= A7XX && (flushes & TU_CMD_FLAG_CCHE_INVALIDATE) &&
        /* Invalidating UCHE seems to also invalidate CCHE */
        !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE)) {
@@ -494,6 +958,7 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
        */
       tu_cs_emit_wfi(cs);
       tu_cs_emit_pkt7(cs, CP_CCHE_INVALIDATE, 0);
+      pons_emitted_cche_wfi = true;
    }
    if (CHIP == A7XX && (flushes & TU_CMD_FLAG_RTU_INVALIDATE) &&
        FD_QUIRK(cmd_buffer->device->physical_device->info, QCTDD10497382_rt_workaround))
@@ -520,10 +985,25 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
          tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_SUBPASS_FENCE);
       }
    }
-   if (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE)
-      tu_cs_emit_wfi(cs);
+   if (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE) {
+      static int s_no_dwfi = -1;
+      if (s_no_dwfi < 0) {
+         const char *v = getenv("TU_CCHE_NO_DOUBLE_WFI");
+         s_no_dwfi = (v && v[0] == '0') ? 0 : 1;
+      }
+      bool skip_dwfi = s_no_dwfi && pons_emitted_cche_wfi &&
+         !emit_subpass_slice_fence &&
+         !(flushes & TU_CMD_FLAG_WAIT_MEM_WRITES) &&
+         !(CHIP == A7XX && (flushes & TU_CMD_FLAG_RTU_INVALIDATE));
+      if (!skip_dwfi)
+         tu_cs_emit_wfi(cs);
+   }
    if (flushes & TU_CMD_FLAG_WAIT_FOR_ME)
       tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+   if (__builtin_expect(wf_fl_timed, 0)) {
+      tu_cs_emit_wfi(cs);
+      cs->reg_to_mem(wf_fl_iova1, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
 }
 
 static void
@@ -2463,6 +2943,326 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
  * programmed before rendering the bins and isn't saved/restored by the CP
  * because it is always the same for GMEM render passes.
  */
+/* PONS v119: Compute-only LPAC preamble (100% silicon-verified on Adreno 830 a8xx) */
+template <chip CHIP>
+static void
+tu6_init_lpac_cs(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   struct tu_device *dev = cmd->device;
+   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+   tu_cs_emit_wfi(cs);
+
+   if (CHIP >= A7XX) {
+      tu_cs_emit_write_reg(cs, REG_A7XX_SP_UNKNOWN_AB01, 0);
+      tu_cs_emit_write_reg(cs, REG_A7XX_SP_HLSQ_MODE_CNTL, 0);
+   }
+   if (CHIP >= A8XX) {
+      tu_cs_emit_write_reg(cs, REG_A8XX_SP_UNKNOWN_AB23, 0);
+   }
+   tu_cs_emit_write_reg(cs, REG_A6XX_SP_PERFCTR_SHADER_MASK, 0x3f);
+   tu_cs_emit_regs(cs, A6XX_SP_MODE_CNTL(.constant_demotion_enable = true,
+                                         .isammode = ISAMMODE_GL,
+                                         .shared_consts_enable = false));
+   tu_cs_emit_regs(cs, TPL1_MODE_CNTL(CHIP, .isammode = ISAMMODE_GL,
+                                      .texcoordroundmode = dev->instance->drirc.misc.use_tex_coord_round_nearest_even_mode
+                                         ? COORD_ROUND_NEAREST_EVEN
+                                         : COORD_TRUNCATE,
+                                      .nearestmipsnap = CLAMP_ROUND_TRUNCATE,
+                                      .destdatatypeoverride = true,
+                                      .clamp_disable = true));
+   tu_cs_emit_regs(cs, A6XX_TPL1_CS_BORDER_COLOR_BASE(.qword = dev->global_bo->iova + gb_offset(bcolor_builtin)));
+   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+         .cs_state = true,
+         .cs_uav = true,
+         .cs_shared_const = true,
+         .cs_bindless = CHIP == A6XX ? 0x1f : 0xff));
+   tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+   tu_cs_emit_wfi(cs);
+}
+
+/* PONS v119: LPAC-only cache flushes (UCHE clean/inval + CS bindless + WFI/WFM; NO CCU/LRZ/GFX!) */
+template <chip CHIP>
+static void
+tu6_emit_lpac_flushes_impl(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   struct tu_cache_state *cache = &cmd->state.cache;
+   BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
+   if (!flushes)
+      return;
+   BITMASK_ENUM(tu_cmd_flush_bits) lpac_mask =
+      TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_CACHE_INVALIDATE |
+      TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE |
+      TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_WAIT_FOR_ME |
+      TU_CMD_FLAG_WAIT_MEM_WRITES | TU_CMD_FLAG_CCHE_INVALIDATE;
+   BITMASK_ENUM(tu_cmd_flush_bits) lf = flushes & lpac_mask;
+   cache->flush_bits &= ~lpac_mask;
+
+   if (lf & TU_CMD_FLAG_CACHE_CLEAN) {
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
+      cmd->state.cs_buf_uche_dirty = false;
+   }
+   if (lf & TU_CMD_FLAG_CACHE_INVALIDATE)
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+   if (CHIP >= A7XX && (lf & TU_CMD_FLAG_CCHE_INVALIDATE) &&
+       !(lf & TU_CMD_FLAG_CACHE_INVALIDATE)) {
+      /* PONS v119h: CP_CCHE_INVALIDATE is not in the silicon-verified LPAC
+       * packet set; a UCHE invalidate also invalidates CCHE (see
+       * tu_emit_cache_flush), so use WFI + CACHE_INVALIDATE event instead. */
+      tu_cs_emit_wfi(cs);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+   }
+   if (lf & TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE) {
+      if (CHIP < A8XX) {
+         tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP, .cs_bindless = CHIP == A6XX ? 0x1f : 0xff));
+      }
+      tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
+   }
+   if (lf & TU_CMD_FLAG_WAIT_MEM_WRITES)
+      tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+   if (lf & TU_CMD_FLAG_WAIT_FOR_IDLE)
+      tu_cs_emit_wfi(cs);
+   if (lf & TU_CMD_FLAG_WAIT_FOR_ME)
+      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+}
+
+template <chip CHIP>
+static void
+tu_lpac_seal_impl(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->lpac_sealed)
+      return;
+   cmd->lpac_sealed = true;
+   cmd->lpac_active = false;
+   if (!cmd->lpac_started)
+      return;
+   tu_emit_event_write<CHIP>(cmd, &cmd->lpac_cs, FD_CACHE_CLEAN);
+   tu_cs_emit_wfi(&cmd->lpac_cs);
+   tu_cs_emit_pkt7(&cmd->lpac_cs, CP_WAIT_MEM_WRITES, 0);
+   tu_cs_end(&cmd->lpac_cs);
+
+   cmd->state.cache.flush_bits |= TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_WAIT_FOR_IDLE;
+   cmd->state.cs_pipeline_dirty = true;
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+}
+
+template <chip CHIP>
+static void
+tu6_reinit_split_cs(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   if (CHIP >= A7XX) {
+      tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_COLOR);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_DEPTH);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_INVALIDATE);
+      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+      tu_cs_emit_wfi(cs);
+   }
+   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+         .vs_state = true, .hs_state = true, .ds_state = true,
+         .gs_state = true, .fs_state = true, .cs_state = true,
+         .cs_uav = true, .gfx_uav = true,
+         .cs_shared_const = true, .gfx_shared_const = true,
+         .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+         .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff));
+   tu_cs_emit_wfi(cs);
+   tu6_init_static_regs<CHIP>(cmd->device, cs);
+   tu_init_hw_rp<CHIP>(cs);
+   emit_rb_ccu_cntl<CHIP>(cs, cmd->device, false);
+   emit_vpc_attr_buf<CHIP>(cs, cmd->device, false);
+   cmd->state.ccu_state = TU_CMD_CCU_SYSMEM;
+   tu_disable_draw_states(cmd, cs);
+   tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+   tu_cs_emit_qw(cs, cmd->device->bin_preamble_entry.bo->iova +
+                     cmd->device->bin_preamble_entry.offset);
+   tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(cmd->device->bin_preamble_entry.size / sizeof(uint32_t)) |
+                  CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
+   if (CHIP >= A7XX) {
+      tu7_thread_control(cs, CP_SET_THREAD_BV);
+      tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
+      tu_cs_emit_qw(cs, cmd->device->bin_preamble_bv_entry.bo->iova +
+                        cmd->device->bin_preamble_bv_entry.offset);
+      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(cmd->device->bin_preamble_bv_entry.size / sizeof(uint32_t)) |
+                     CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
+      tu7_thread_control(cs, CP_SET_THREAD_BOTH);
+   }
+   cmd->state.cs_pipeline_dirty = true;
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+}
+
+void
+tu_lpac_emit_flushes(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+{
+   switch (cmd->device->physical_device->info->chip) {
+   case 6: tu6_emit_lpac_flushes_impl<A6XX>(cmd, cs); break;
+   case 7: tu6_emit_lpac_flushes_impl<A7XX>(cmd, cs); break;
+   case 8: tu6_emit_lpac_flushes_impl<A8XX>(cmd, cs); break;
+   default: break;
+   }
+}
+
+struct tu_cs *
+tu_lpac_acquire_cs(struct tu_cmd_buffer *cmd)
+{
+   if (!cmd->lpac_started) {
+      cmd->lpac_started = true;
+      cmd->lpac_bound_shader = NULL;
+      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      switch (cmd->device->physical_device->info->chip) {
+      case 6: tu6_init_lpac_cs<A6XX>(cmd, &cmd->lpac_cs); break;
+      case 7: tu6_init_lpac_cs<A7XX>(cmd, &cmd->lpac_cs); break;
+      case 8: tu6_init_lpac_cs<A8XX>(cmd, &cmd->lpac_cs); break;
+      default: break;
+      }
+   }
+   return &cmd->lpac_cs;
+}
+
+#include <dlfcn.h>
+static void
+pons_lpac_seal_note(uintptr_t ra)
+{
+   static struct { uintptr_t off; uint32_t n; } tab[48];
+   static uint32_t total;
+   static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+   Dl_info di = {};
+   uintptr_t off = ra;
+   if (dladdr((void *)ra, &di) && di.dli_fbase)
+      off = ra - (uintptr_t)di.dli_fbase;
+   pthread_mutex_lock(&mtx);
+   unsigned i;
+   for (i = 0; i < 48 && tab[i].n && tab[i].off != off; i++) ;
+   if (i < 48) { tab[i].off = off; tab[i].n++; }
+   if ((++total % 1500) == 0) {
+      fprintf(stderr, "[TU_LPAC] SEAL-HIST total=%u:", total);
+      for (unsigned j = 0; j < 48 && tab[j].n; j++)
+         fprintf(stderr, " +0x%lx=%u", (unsigned long)tab[j].off, tab[j].n);
+      fprintf(stderr, "\n");
+   }
+   pthread_mutex_unlock(&mtx);
+}
+
+void
+pons_lpac_trace(struct tu_cmd_buffer *cmd, const char *tag)
+{
+   if (cmd->pons_c4.armed && !cmd->pons_c4.decided)   /* PONS v128 C4 */
+      pons_c4_on_op(cmd, tag);
+   if (__builtin_expect(cmd->pons_c2.skip_on, 0))   /* PONS v129 C2h */
+      pons_c2h_on_op(cmd, tag);
+   if (__builtin_expect(cmd->pons_c2b.armed && !cmd->pons_c2b.decided &&
+                        cmd->pons_c2b.ended, 0))   /* PONS v130 C2b */
+      pons_c2b_on_op(cmd, tag);
+   if (cmd->pons_c1.armed && !cmd->pons_c1.decided && !cmd->pons_c1.rp_seen) {
+      cmd->pons_c1.btw[cmd->pons_c1.nbtw & 7] = tag;
+      cmd->pons_c1.nbtw++;
+   }
+   if (cmd->pons_c2.armed && !cmd->pons_c2.decided && cmd->pons_c2.prod_ended &&
+       !cmd->pons_c2.rp_seen) {   /* PONS v127 C2 */
+      cmd->pons_c2.btw[cmd->pons_c2.nbtw & 7] = tag;
+      cmd->pons_c2.nbtw++;
+   }
+   if (!pons_lpac_log_enabled() || cmd->lpac_trace_done)
+      return;
+   uint8_t n = cmd->lpac_trace_len;
+   if (n && cmd->lpac_trace[n - 1] == tag && cmd->lpac_trace_rep[n - 1] < 65535) {
+      cmd->lpac_trace_rep[n - 1]++;
+      return;
+   }
+   if (n >= 96)
+      return;
+   cmd->lpac_trace[n] = tag;
+   cmd->lpac_trace_rep[n] = 1;
+   cmd->lpac_trace_len = n + 1;
+}
+
+void
+pons_lpac_trace_print(struct tu_cmd_buffer *cmd, unsigned sub, unsigned cb)
+{
+   char buf[2048];
+   size_t o = 0;
+   for (unsigned i = 0; i < cmd->lpac_trace_len && o < sizeof(buf) - 48; i++) {
+      const char *t = cmd->lpac_trace[i];
+      if (!strncmp(t, "tu_Cmd", 6)) t += 6;
+      if (cmd->lpac_trace_rep[i] > 1)
+         o += snprintf(buf + o, sizeof(buf) - o, "%s*%u ", t, cmd->lpac_trace_rep[i]);
+      else
+         o += snprintf(buf + o, sizeof(buf) - o, "%s ", t);
+   }
+   buf[o] = 0;
+   fprintf(stderr, "[TU_LPAC] TRACE sub=%u cb=%u: %s\n", sub, cb, buf);
+}
+
+/* barrier tag: B<src><dst> (L if any image layout change); nibble bits:
+ * 1=transfer 2=compute 4=graphics 8=all/top/bottom/host */
+static unsigned
+pons_stage_cls(VkPipelineStageFlags2 s)
+{
+   unsigned c = 0;
+   if (s & (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+            VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT))
+      c |= 1;
+   if (s & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+      c |= 2;
+   if (s & (VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT))
+      c |= 4;
+   if (s & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_HOST_BIT))
+      c |= 8;
+   return c;
+}
+
+const char *
+pons_barrier_tag(const VkDependencyInfo *dep)
+{
+   static char tab[512][6];
+   static bool init = false;
+   if (!init) {
+      for (int i = 0; i < 512; i++)
+         snprintf(tab[i], sizeof(tab[i]), "%c%x%x", (i & 256) ? 'L' : 'B', (i >> 4) & 15, i & 15);
+      init = true;
+   }
+   unsigned s = 0, dd = 0, lay = 0;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
+      s |= pons_stage_cls(dep->pMemoryBarriers[i].srcStageMask);
+      dd |= pons_stage_cls(dep->pMemoryBarriers[i].dstStageMask);
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
+      s |= pons_stage_cls(dep->pBufferMemoryBarriers[i].srcStageMask);
+      dd |= pons_stage_cls(dep->pBufferMemoryBarriers[i].dstStageMask);
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+      s |= pons_stage_cls(dep->pImageMemoryBarriers[i].srcStageMask);
+      dd |= pons_stage_cls(dep->pImageMemoryBarriers[i].dstStageMask);
+      if (dep->pImageMemoryBarriers[i].oldLayout != dep->pImageMemoryBarriers[i].newLayout)
+         lay = 1;
+   }
+   return tab[(lay << 8) | ((s & 15) << 4) | (dd & 15)];
+}
+
+__attribute__((noinline)) void
+tu_lpac_seal(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->lpac_sealed)
+      return;
+   if (pons_lpac_log_enabled()) {
+      uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+      cmd->lpac_seal_ra = ra;
+      pons_lpac_seal_note(ra);
+   }
+   switch (cmd->device->physical_device->info->chip) {
+   case 6: tu_lpac_seal_impl<A6XX>(cmd); break;
+   case 7: tu_lpac_seal_impl<A7XX>(cmd); break;
+   case 8: tu_lpac_seal_impl<A8XX>(cmd); break;
+   default: cmd->lpac_sealed = true; cmd->lpac_active = false; break;
+   }
+}
+
 template <chip CHIP>
 static void
 tu_emit_bin_preamble(struct tu_device *dev, struct tu_cs *cs, bool bv)
@@ -2546,6 +3346,7 @@ template <chip CHIP>
 static void
 tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
+   cmd->state.wf_cmd_iova1 = 0;
    struct tu_device *dev = cmd->device;
    const struct tu_physical_device *phys_dev = dev->physical_device;
 
@@ -2678,6 +3479,13 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    }
 
    tu_cs_sanity_check(cs);
+   if (__builtin_expect(pons_wf_enabled(), 0) && cs == &cmd->cs) {
+      uint64_t wf_i0 = 0, wf_i1 = 0;
+      if (pons_wf_alloc(cmd->device, PONS_WF_CMDBUF, 0, 0, &wf_i0, &wf_i1)) {
+         cs->reg_to_mem(wf_i0, CP_ALWAYS_ON_COUNTER(CHIP));
+         cmd->state.wf_cmd_iova1 = wf_i1;
+      }
+   }
 }
 
 bool
@@ -3288,6 +4096,18 @@ tu7_emit_concurrent_binning_start(struct tu_cmd_buffer *cmd,
                                   struct tu_cs *cs,
                                   bool disable_cb)
 {
+   static int s_sel_cb = -1;
+   if (__builtin_expect(s_sel_cb < 0, 0)) {
+      const char *scb = getenv("TU_SELECTIVE_CB");
+      s_sel_cb = (scb && scb[0] == '1') ? 1 : 0;
+   }
+   if (s_sel_cb && !disable_cb) {
+      bool depth_only = cmd->state.subpass &&
+         cmd->state.subpass->color_count == 0 &&
+         cmd->state.subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED;
+      if (!depth_only)
+         disable_cb = true;
+   }
    if (tu7_cb_disable_reason(disable_cb, cmd, "disable_cb") ||
        /* LRZ can only be cleared via fast clear in BV. Disable CB if we can't
         * use it.
@@ -4268,11 +5088,937 @@ tu_cmd_render_sysmem(struct tu_cmd_buffer *cmd,
    tu_trace_end_render_pass<CHIP>(cmd, false, NULL);
 }
 
+namespace {
+struct PonsRpTimingSlot {
+   char key[96];
+   uint32_t draws;
+};
+struct PonsRpTimingState {
+   pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+   struct tu_bo *bo = NULL;
+   uint64_t *ts = NULL;
+   PonsRpTimingSlot *meta = NULL;
+   uint32_t cap = 65536;
+   uint32_t cursor = 0;
+   int enabled = -1;
+};
+static PonsRpTimingState s_rpt;
+
+/* ============================================================================
+ * PONS v97: TU_FS_TIMING=1 — Per-FS hardware GPU microsecond timer for G-Buffer
+ * (att >= 5, i.e. the 20.63 ms/frame 6-MRT G-Buffer pass in SYS mode!).
+ * Zero overhead when TU_FS_TIMING is unset.
+ * ============================================================================ */
+struct PonsFsTimingSlot {
+   char name[48];
+   uint32_t waves;
+   uint32_t instrs;
+   uint32_t idx_cnt;
+};
+struct PonsFsTimingState {
+   pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+   struct tu_bo *bo = NULL;
+   uint64_t *ts = NULL;
+   PonsFsTimingSlot *meta = NULL;
+   uint32_t cap = 131072;
+   uint32_t cursor = 0;
+   int enabled = -1;
+};
+static PonsFsTimingState s_fst;
+
+static bool pons_fs_timing_enabled() {
+   if (__builtin_expect(s_fst.enabled < 0, 0)) {
+      const char *v = getenv("TU_FS_TIMING");
+      s_fst.enabled = (v && v[0] >= '1' && v[0] <= '2') ? (v[0] - '0') : 0;
+   }
+   return s_fst.enabled >= 1;
+}
+
+static uint32_t pons_fs_timing_alloc(struct tu_cmd_buffer *cmd, uint32_t idx_cnt,
+                                     uint64_t *out_iova0, uint64_t *out_iova1) {
+   /* Mode 1: ONLY multi-MRT G-Buffer draws (FS outputs_count >= 4). Mode 2: all draws! */
+   if (s_fst.enabled == 1) {
+      const struct tu_shader *fsh0 = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+      const struct ir3_shader_variant *fv0 = fsh0 ? fsh0->variant : NULL;
+      if (!fv0 || fv0->outputs_count < 4u)
+         return UINT32_MAX;
+   }
+   struct tu_device *dev = cmd->device;
+   pthread_mutex_lock(&s_fst.mtx);
+   if (!s_fst.bo) {
+      if (tu_bo_init_new(dev, NULL, &s_fst.bo, (uint64_t)s_fst.cap * 16ull, TU_BO_ALLOC_NO_FLAGS, "pons_fs_timing") == VK_SUCCESS &&
+          tu_bo_map(dev, s_fst.bo, NULL) == VK_SUCCESS) {
+         s_fst.ts = (uint64_t *)s_fst.bo->map;
+         memset(s_fst.ts, 0, (size_t)s_fst.cap * 16u);
+         s_fst.meta = (PonsFsTimingSlot *)calloc(s_fst.cap, sizeof(PonsFsTimingSlot));
+      } else {
+         s_fst.enabled = 0;
+         pthread_mutex_unlock(&s_fst.mtx);
+         return UINT32_MAX;
+      }
+   }
+   uint32_t slot = s_fst.cursor;
+   if (slot >= s_fst.cap) {
+      pthread_mutex_unlock(&s_fst.mtx);
+      return UINT32_MAX;
+   }
+   s_fst.cursor = slot + 1u;
+   const struct tu_shader *fsh = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   const struct ir3_shader_variant *fv = fsh ? fsh->variant : NULL;
+   const char *fn = (fv && fv->name && fv->name[0]) ? fv->name : ((fv && fv->blake3_str[0]) ? fv->blake3_str : "null_fs");
+   PonsFsTimingSlot *m = &s_fst.meta[slot];
+   snprintf(m->name, sizeof(m->name), "%.47s", fn);
+   m->waves = fv ? fv->info.max_waves : 0;
+   m->instrs = fv ? fv->info.sizedwords / 2u : 0;
+   m->idx_cnt = idx_cnt;
+   *out_iova0 = s_fst.bo->iova + (uint64_t)slot * 16ull;
+   *out_iova1 = *out_iova0 + 8ull;
+
+   if (slot > 0 && (slot & 1023u) == 0u) {
+      struct Agg { uint64_t ticks = 0, draws = 0, idxs = 0; uint32_t waves = 0, instrs = 0; };
+      std::unordered_map<std::string, Agg> agg;
+      for (uint32_t i = 0; i < slot; i++) {
+         uint64_t t0 = __atomic_load_n(&s_fst.ts[2u * i], __ATOMIC_RELAXED);
+         uint64_t t1 = __atomic_load_n(&s_fst.ts[2u * i + 1u], __ATOMIC_RELAXED);
+         if (t0 && t1 && t1 >= t0 && (t1 - t0) < 19200000ull) {
+            auto &a = agg[s_fst.meta[i].name];
+            a.ticks += (t1 - t0);
+            a.draws++;
+            a.idxs += s_fst.meta[i].idx_cnt;
+            a.waves = s_fst.meta[i].waves;
+            a.instrs = s_fst.meta[i].instrs;
+         }
+      }
+      FILE *fp = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/gpu_prof_gbuf_timing.tsv", "w");
+      if (fp) {
+         fprintf(fp, "fs_name\ttotal_us\tdraws\tavg_us\twaves\tinstrs\ttotal_idx\n");
+         for (const auto &kv : agg) {
+            double us = (double)kv.second.ticks / 19.2;
+            fprintf(fp, "%s\t%.1f\t%" PRIu64 "\t%.1f\t%u\t%u\t%" PRIu64 "\n",
+                    kv.first.c_str(), us, kv.second.draws,
+                    kv.second.draws ? us / (double)kv.second.draws : 0.0,
+                    kv.second.waves, kv.second.instrs, kv.second.idxs);
+         }
+         fclose(fp);
+      }
+   }
+   pthread_mutex_unlock(&s_fst.mtx);
+   return slot;
+}
+
+
+static bool pons_rp_timing_enabled() {
+   if (__builtin_expect(s_rpt.enabled < 0, 0)) {
+      const char *v = getenv("TU_RP_TIMING");
+      s_rpt.enabled = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_rpt.enabled == 1;
+}
+
+static uint32_t pons_rp_timing_alloc(struct tu_cmd_buffer *cmd, bool is_sysmem,
+                                     uint64_t *out_iova0, uint64_t *out_iova1) {
+   struct tu_device *dev = cmd->device;
+   pthread_mutex_lock(&s_rpt.mtx);
+   if (!s_rpt.bo) {
+      if (tu_bo_init_new(dev, NULL, &s_rpt.bo, (uint64_t)s_rpt.cap * 16ull, TU_BO_ALLOC_NO_FLAGS, "pons_rp_timing") == VK_SUCCESS &&
+          tu_bo_map(dev, s_rpt.bo, NULL) == VK_SUCCESS) {
+         s_rpt.ts = (uint64_t *)s_rpt.bo->map;
+         memset(s_rpt.ts, 0, (size_t)s_rpt.cap * 16u);
+         s_rpt.meta = (PonsRpTimingSlot *)calloc(s_rpt.cap, sizeof(PonsRpTimingSlot));
+      } else {
+         s_rpt.enabled = 0;
+         pthread_mutex_unlock(&s_rpt.mtx);
+         return UINT32_MAX;
+      }
+   }
+   uint32_t slot = s_rpt.cursor++;
+   if (slot >= s_rpt.cap) {
+      pthread_mutex_unlock(&s_rpt.mtx);
+      return UINT32_MAX;
+   }
+   const struct tu_framebuffer *fb = cmd->state.framebuffer;
+   const struct tu_render_pass *pass = cmd->state.pass;
+   uint32_t w = fb ? fb->width : 0, h = fb ? fb->height : 0;
+   uint32_t col = 0, dep = 0;
+   uint32_t f0 = 0, f1 = 0, f2 = 0;
+   if (pass && pass->subpass_count > 0) {
+      col = pass->subpasses[0].color_count;
+      dep = (pass->subpasses[0].depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) ? 1 : 0;
+   }
+   if (pass) {
+      if (pass->attachment_count > 0) f0 = (uint32_t)pass->attachments[0].format;
+      if (pass->attachment_count > 1) f1 = (uint32_t)pass->attachments[1].format;
+      if (pass->attachment_count > 2) f2 = (uint32_t)pass->attachments[2].format;
+   }
+   uint32_t ld_m = 0, st_m = 0;
+   if (pass) {
+      for (uint32_t ai = 0; ai < pass->attachment_count && ai < 8u; ai++) {
+         if (pass->attachments[ai].load) ld_m |= (1u << ai);
+         if (pass->attachments[ai].store) st_m |= (1u << ai);
+      }
+   }
+   const char *tfs = cmd->state.rp.pons_top_fs[0] ? cmd->state.rp.pons_top_fs : "-";
+   PonsRpTimingSlot *m = &s_rpt.meta[slot];
+   snprintf(m->key, sizeof(m->key), "%ux%u_c%u_d%u_f%u,%u,%u_l%x_s%x_%s_%s",
+            w, h, col, dep, f0, f1, f2, ld_m, st_m, tfs, is_sysmem ? "SYS" : "GMEM");
+   m->draws = cmd->state.rp.drawcall_count;
+   *out_iova0 = s_rpt.bo->iova + (uint64_t)slot * 16ull;
+   *out_iova1 = *out_iova0 + 8ull;
+
+   if (slot > 0 && (slot & 255u) == 0u) {
+      struct Agg { uint64_t ticks = 0, calls = 0, draws = 0; };
+      std::unordered_map<std::string, Agg> agg;
+      for (uint32_t i = 0; i < slot; i++) {
+         uint64_t t0 = __atomic_load_n(&s_rpt.ts[2u * i], __ATOMIC_RELAXED);
+         uint64_t t1 = __atomic_load_n(&s_rpt.ts[2u * i + 1u], __ATOMIC_RELAXED);
+         if (t0 && t1 && t1 >= t0 && (t1 - t0) < 19200000ull * 2ull) {
+            auto &a = agg[s_rpt.meta[i].key];
+            a.ticks += (t1 - t0);
+            a.calls++;
+            a.draws += s_rpt.meta[i].draws;
+         }
+      }
+      FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/gpu_prof_rp_timing.tsv", "w");
+      if (f) {
+         fprintf(f, "key\ttotal_us\tcalls\tavg_us\tavg_draws\n");
+         for (const auto &kv : agg) {
+            double us = (double)kv.second.ticks / 19.2;
+            fprintf(f, "%s\t%.1f\t%llu\t%.1f\t%.1f\n",
+                    kv.first.c_str(), us, (unsigned long long)kv.second.calls,
+                    kv.second.calls ? us / kv.second.calls : 0.0,
+                    kv.second.calls ? (double)kv.second.draws / kv.second.calls : 0.0);
+         }
+         fclose(f);
+      }
+      const char *tlv = getenv("TU_FRAME_TIMELINE");
+      if (tlv && tlv[0] == '1' && slot >= 512u) {
+         FILE *tf = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/frame_timeline_rp.tsv", "w");
+         if (tf) {
+            fprintf(tf, "type\tidx\tt0\tt1\tdur_us\tinfo\textra\n");
+            uint32_t start = (slot > 600u) ? (slot - 600u) : 0u;
+            for (uint32_t i = start; i < slot; i++) {
+               uint64_t t0 = __atomic_load_n(&s_rpt.ts[2u * i], __ATOMIC_RELAXED);
+               uint64_t t1 = __atomic_load_n(&s_rpt.ts[2u * i + 1u], __ATOMIC_RELAXED);
+               if (t0 && t1 && t1 >= t0 && (t1 - t0) < 19200000ull * 2ull) {
+                  fprintf(tf, "RP\t%u\t%llu\t%llu\t%.1f\t%s\tdraws=%u\n",
+                          i, (unsigned long long)t0, (unsigned long long)t1,
+                          (double)(t1 - t0) / 19.2, s_rpt.meta[i].key, s_rpt.meta[i].draws);
+               }
+            }
+            fclose(tf);
+         }
+      }
+   }
+   pthread_mutex_unlock(&s_rpt.mtx);
+   return slot;
+}
+}
+
+/* ==== PONS v121 G1: TU_RES_TRACE resource-identity trace ======================
+ * Record-time trace (DXVK records on a single CS thread, so record order equals
+ * submission order).  Draws are recorded inside DXVK's per-render-pass secondary
+ * command buffers before vkCmdBeginRendering of the primary, so draw lines are
+ * buffered per command buffer, moved to the primary in vkCmdExecuteCommands and
+ * written after the RP header line in tu_cmd_render.  Dispatches and transfers
+ * are written immediately.
+ * Columns: frame seq rp op name name2 info res
+ *   frame = battle-frame counter (G-buffer RP >= 2 Mpx with >= 4 colour
+ *           attachments that follows a Post-FX start draw), seq = line index,
+ *   rp    = RP sequence number for RP/DRAW lines, '-' otherwise.
+ *   res   = space-separated entries "slot=KIND:key=val:key=val...". */
+#include <cstdarg>
+#include <map>
+#include <string>
+#include <sys/stat.h>
+#include "vk_enum_to_str.h"
+
+int pons_rt_flag = -1;
+
+struct PonsRtImg {
+   uint64_t size;
+   const void *img;
+   VkFormat fmt;
+   uint32_t w, h, d, mips, layers, usage, flags;
+   bool ubwc;
+};
+
+struct PonsRtPending {
+   std::string lines;   /* '\n'-separated line bodies (op name name2 info res) */
+   char fs[16];
+   uint32_t draws;
+};
+
+struct PonsRtState {
+   pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+   int state = 0;            /* 0 = wait for start FS, 1 = logging, 2 = done */
+   uint32_t max_ops = 600, ops = 0, skip = 0, starts = 0;
+   uint64_t max_bytes = 4ull << 20, bytes = 0;
+   uint64_t frame = 0, seq = 0, rp_seq = 0;
+   bool pfx_seen = false;
+   char start[32] = "e5f27646";
+   char path[256] = "/data/user/0/io.github.pons/cache/amphora-tmp/res_trace.tsv";
+   FILE *f = NULL;
+   std::map<uint64_t, PonsRtImg> imgs;
+   std::unordered_map<const void *, PonsRtPending> pending;
+};
+static PonsRtState s_rt;
+
+int
+pons_rt_init_flag(void)
+{
+   pthread_mutex_lock(&s_rt.mtx);
+   if (pons_rt_flag < 0) {
+      const char *v = getenv("TU_RES_TRACE");
+      int en = (v && v[0] == '1') ? 1 : 0;
+      if (en) {
+         const char *e;
+         if ((e = getenv("TU_RES_TRACE_OPS")) && atoi(e) > 0)
+            s_rt.max_ops = (uint32_t)atoi(e);
+         if ((e = getenv("TU_RES_TRACE_SKIP")) && atoi(e) > 0)
+            s_rt.skip = (uint32_t)atoi(e);
+         if ((e = getenv("TU_RES_TRACE_MAX_MB")) && atoi(e) > 0)
+            s_rt.max_bytes = (uint64_t)atoi(e) << 20;
+         if ((e = getenv("TU_RES_TRACE_START")) && e[0])
+            snprintf(s_rt.start, sizeof(s_rt.start), "%s", e);
+         if ((e = getenv("TU_RES_TRACE_FILE")) && e[0])
+            snprintf(s_rt.path, sizeof(s_rt.path), "%s", e);
+         fprintf(stderr, "[TU_RES_TRACE] on: start=%s skip=%u ops=%u max=%lluMB file=%s\n",
+                 s_rt.start, s_rt.skip, s_rt.max_ops,
+                 (unsigned long long)(s_rt.max_bytes >> 20), s_rt.path);
+      }
+      __atomic_store_n(&pons_rt_flag, en, __ATOMIC_RELEASE);
+   }
+   int r = pons_rt_flag;
+   pthread_mutex_unlock(&s_rt.mtx);
+   return r;
+}
+
+static void
+pons_rt_write_locked(const char *s, size_t n)
+{
+   if (!s_rt.f) {
+      if (s_rt.bytes)   /* already failed / finished */
+         return;
+      mkdir("/data/user/0/io.github.pons/cache/amphora-tmp", 0777);
+      s_rt.f = fopen(s_rt.path, "w");
+      if (!s_rt.f) {
+         fprintf(stderr, "[TU_RES_TRACE] cannot open %s\n", s_rt.path);
+         s_rt.state = 2;
+         s_rt.bytes = 1;
+         return;
+      }
+      int hn = fprintf(s_rt.f,
+                       "#pons_res_trace v1 start=%s skip=%u ops=%u\n"
+                       "#frame\tseq\trp\top\tname\tname2\tinfo\tres\n",
+                       s_rt.start, s_rt.skip, s_rt.max_ops);
+      s_rt.bytes += hn > 0 ? (uint64_t)hn : 0;
+   }
+   if (s_rt.bytes >= s_rt.max_bytes)
+      return;
+   fwrite(s, 1, n, s_rt.f);
+   s_rt.bytes += n;
+   if (s_rt.bytes >= s_rt.max_bytes) {
+      fputs("#TRUNCATED (TU_RES_TRACE_MAX_MB)\n", s_rt.f);
+      s_rt.state = 2;
+   }
+}
+
+/* Emit one line body with the frame/seq/rp prefix. */
+static void
+pons_rt_emit_locked(const char *rp, const char *body, size_t n)
+{
+   char pre[64];
+   int pn = snprintf(pre, sizeof(pre), "%llu\t%llu\t%s\t",
+                     (unsigned long long)s_rt.frame,
+                     (unsigned long long)s_rt.seq++, rp);
+   std::string l;
+   l.reserve(pn + n + 1);
+   l.append(pre, pn);
+   l.append(body, n);
+   l.push_back('\n');
+   pons_rt_write_locked(l.data(), l.size());
+}
+
+static void
+pons_rt_appendf(std::string &o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void
+pons_rt_appendf(std::string &o, const char *fmt, ...)
+{
+   char b[512];
+   va_list ap;
+   va_start(ap, fmt);
+   int n = vsnprintf(b, sizeof(b), fmt, ap);
+   va_end(ap);
+   if (n > 0)
+      o.append(b, MIN2((size_t)n, sizeof(b) - 1));
+}
+
+static const char *
+pons_rt_fmt(VkFormat f)
+{
+   const char *s = vk_Format_to_str(f);
+   return (s && !strncmp(s, "VK_FORMAT_", 10)) ? s + 10 : (s ? s : "?");
+}
+
+static void
+pons_rt_name12(char out[16], const struct ir3_shader_variant *v)
+{
+   const char *n = (v && v->name && v->name[0]) ? v->name : NULL;
+   if (n) {
+      const char *dot = strchr(n, '.');
+      if (dot && dot - n <= 3)
+         n = dot + 1;
+      snprintf(out, 16, "%.12s", n);
+   } else if (v && v->blake3_str[0]) {
+      snprintf(out, 16, "%.12s", v->blake3_str);
+   } else {
+      snprintf(out, 16, "-");
+   }
+}
+
+/* ":img=..." for the registered image containing iova (if any). */
+static void
+pons_rt_img_lookup_locked(std::string &o, uint64_t iova)
+{
+   if (!iova || s_rt.imgs.empty())
+      return;
+   auto it = s_rt.imgs.upper_bound(iova);
+   if (it == s_rt.imgs.begin())
+      return;
+   --it;
+   if (iova >= it->first + it->second.size)
+      return;
+   const PonsRtImg &r = it->second;
+   pons_rt_appendf(o, ":img=0x%llx:ifmt=%s:ext=%ux%ux%u:mips=%u:layers=%u:usage=0x%x:iubwc=%d:off=0x%llx",
+                   (unsigned long long)it->first, pons_rt_fmt(r.fmt), r.w, r.h, r.d,
+                   r.mips, r.layers, r.usage, r.ubwc ? 1 : 0,
+                   (unsigned long long)(iova - it->first));
+}
+
+static void
+pons_rt_image_str(std::string &o, const struct tu_image *im)
+{
+   if (!im) {
+      o += ":img=0";
+      return;
+   }
+   pons_rt_appendf(o, ":img=0x%llx:ifmt=%s:ext=%ux%ux%u:mips=%u:layers=%u:usage=0x%x:iubwc=%d",
+                   (unsigned long long)im->iova, pons_rt_fmt(im->vk.format),
+                   im->vk.extent.width, im->vk.extent.height, im->vk.extent.depth,
+                   im->vk.mip_levels, im->vk.array_layers, (unsigned)im->vk.usage,
+                   im->layout[0].ubwc ? 1 : 0);
+}
+
+void
+pons_rt_img_bind(const struct tu_image *image)
+{
+   if (!pons_rt_on() || !image || !image->iova)
+      return;
+   PonsRtImg r;
+   r.size = image->total_size ? image->total_size : 1;
+   r.img = image;
+   r.fmt = image->vk.format;
+   r.w = image->vk.extent.width;
+   r.h = image->vk.extent.height;
+   r.d = image->vk.extent.depth;
+   r.mips = image->vk.mip_levels;
+   r.layers = image->vk.array_layers;
+   r.usage = (uint32_t)image->vk.usage;
+   r.flags = (uint32_t)image->vk.create_flags;
+   r.ubwc = image->layout[0].ubwc;
+   pthread_mutex_lock(&s_rt.mtx);
+   s_rt.imgs[image->iova] = r;
+   pthread_mutex_unlock(&s_rt.mtx);
+}
+
+void
+pons_rt_img_unbind(const struct tu_image *image)
+{
+   if (!pons_rt_on() || !image || !image->iova)
+      return;
+   pthread_mutex_lock(&s_rt.mtx);
+   auto it = s_rt.imgs.find(image->iova);
+   if (it != s_rt.imgs.end() && it->second.img == (const void *)image)
+      s_rt.imgs.erase(it);
+   pthread_mutex_unlock(&s_rt.mtx);
+}
+
+static const char *
+pons_rt_dtype(VkDescriptorType t)
+{
+   switch (t) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER: return "SAMP";
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: return "CIS";
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: return "SI";
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: return "STI";
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: return "UTB";
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: return "STB";
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: return "UBO";
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: return "SSBO";
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return "UBOD";
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: return "SSBOD";
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: return "IA";
+   case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: return "IUB";
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: return "AS";
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT: return "MUT";
+   default: return "?";
+   }
+}
+
+/* Texture/IBO-style descriptor (TEX_MEMOBJ layout, A6XX/A7XX or A8XX). */
+template <chip CHIP>
+static void
+pons_rt_tex_desc_locked(std::string &o, const uint32_t *cd)
+{
+   uint32_t *d = const_cast<uint32_t *>(cd);
+   uint64_t va = tu_desc_get_addr<CHIP>(d);
+   uint32_t w = 0, h = 0;
+   tu_desc_get_dim<CHIP>(d, &w, &h);
+   pons_rt_appendf(o, ":va=0x%llx:hw=%u:dim=%ux%u:ty=%u:ubwc=0x%llx",
+                   (unsigned long long)va, (unsigned)tu_desc_get_format<CHIP>(d),
+                   w, h, (unsigned)tu_desc_get_type<CHIP>(d),
+                   (unsigned long long)tu_desc_get_ubwc<CHIP>(d));
+   pons_rt_img_lookup_locked(o, va);
+}
+
+/* Buffer-view descriptor (SSBO / texel buffer). */
+template <chip CHIP>
+static void
+pons_rt_buf_desc_locked(std::string &o, const uint32_t *cd)
+{
+   uint32_t *d = const_cast<uint32_t *>(cd);
+   enum a6xx_format fmt = tu_desc_get_format<CHIP>(d);
+   uint32_t bs = fmt == FMT6_32_UINT ? 4 : fmt == FMT6_16_UINT ? 2 : fmt == FMT6_8_UINT ? 1 : 0;
+   uint64_t va = tu_desc_get_buffer_addr<CHIP>(d);
+   uint64_t elems;
+   if (CHIP >= A8XX) {
+      elems = pkt_field_get(A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS, d[2]);
+   } else {
+      elems = pkt_field_get(A6XX_TEX_MEMOBJ_1_WIDTH, d[1]) |
+              ((uint64_t)pkt_field_get(A6XX_TEX_MEMOBJ_1_HEIGHT, d[1]) << 15);
+      va += (uint64_t)pkt_field_get(A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS, d[2]) * (bs ? bs : 1);
+   }
+   pons_rt_appendf(o, ":va=0x%llx:elems=%llu:hw=%u:sz=%llu",
+                   (unsigned long long)va, (unsigned long long)elems, (unsigned)fmt,
+                   (unsigned long long)(elems * bs));
+}
+
+/* Every binding of every bound set in set_mask. */
+template <chip CHIP>
+static void
+pons_rt_descs_locked(std::string &o, struct tu_cmd_buffer *cmd,
+                     VkPipelineBindPoint bp, uint32_t set_mask)
+{
+   struct tu_descriptor_state *ds = tu_get_descriptors_state(cmd, bp);
+   uint32_t dyn_base = 0;
+   for (uint32_t s = 0; s < MAX_SETS; s++) {
+      struct tu_descriptor_set *set = ds->sets[s];
+      const struct tu_descriptor_set_layout *L = set ? set->layout : NULL;
+      uint32_t my_dyn = dyn_base;
+      if (L)
+         dyn_base += L->dynamic_offset_size;
+      if (!(set_mask & (1u << s)))
+         continue;
+      if (!set || !L) {
+         pons_rt_appendf(o, " s%u=UNBOUND", s);
+         continue;
+      }
+      bool push = (set == &ds->push_set);
+      for (uint32_t b = 0; b < L->binding_count; b++) {
+         const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+         if (!B->array_size)
+            continue;
+         uint32_t n = MIN2(B->array_size, 8u);
+         for (uint32_t e = 0; e < n; e++) {
+            pons_rt_appendf(o, " s%u.b%u[%u]=%s:st=0x%x%s", s, b, e, pons_rt_dtype(B->type),
+                            B->shader_stages, push ? ":push=1" : "");
+            if (e == 0 && B->array_size > n)
+               pons_rt_appendf(o, ":arr=%u", B->array_size);
+            const uint32_t *d;
+            if (vk_descriptor_type_is_dynamic(B->type)) {
+               d = ds->dynamic_descriptors + (my_dyn + B->dynamic_offset_offset) / 4 +
+                   e * (B->size / 4);
+            } else if (B->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+               pons_rt_appendf(o, ":sz=%u", B->size);
+               continue;
+            } else {
+               if (!set->mapped_ptr) {
+                  o += ":nomap=1";
+                  continue;
+               }
+               d = set->mapped_ptr + B->offset / 4 + e * (B->size / 4);
+            }
+            switch (B->type) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: {
+               uint64_t va = d[0] | ((uint64_t)(d[1] & A6XX_UBO_1_BASE_HI__MASK) << 32);
+               uint32_t vec4 = (d[1] & A6XX_UBO_1_SIZE__MASK) >> A6XX_UBO_1_SIZE__SHIFT;
+               pons_rt_appendf(o, ":va=0x%llx:sz=%u", (unsigned long long)va, vec4 * 16u);
+               break;
+            }
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+               pons_rt_buf_desc_locked<CHIP>(o, d);
+               break;
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+               pons_rt_tex_desc_locked<CHIP>(o, d);
+               break;
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+               pons_rt_tex_desc_locked<CHIP>(o, d);
+               pons_rt_appendf(o, ":samp0=0x%08x:samp1=0x%08x",
+                               d[FDL6_TEX_CONST_DWORDS], d[FDL6_TEX_CONST_DWORDS + 1]);
+               break;
+            case VK_DESCRIPTOR_TYPE_SAMPLER:
+               pons_rt_appendf(o, ":samp0=0x%08x:samp1=0x%08x", d[0], d[1]);
+               break;
+            default:
+               pons_rt_appendf(o, ":raw=%08x.%08x.%08x.%08x.%08x.%08x",
+                               d[0], d[1], d[2], d[3], d[4], d[5]);
+               break;
+            }
+         }
+      }
+   }
+}
+
+static void
+pons_rt_push_consts(std::string &o, const struct tu_cmd_buffer *cmd)
+{
+   int last = -1;
+   for (int i = 0; i < 32; i++)
+      if (cmd->push_constants[i])
+         last = i;
+   if (last < 0)
+      return;
+   o += ";pc=";
+   for (int i = 0; i <= last; i++)
+      pons_rt_appendf(o, "%s%x", i ? "," : "", cmd->push_constants[i]);
+}
+
+/* tu6_draw_common hook (record time, any command buffer level). */
+template <chip CHIP>
+static void
+pons_rt_draw(struct tu_cmd_buffer *cmd, bool indexed, uint32_t draw_count)
+{
+   if (s_rt.state == 2)
+      return;
+   const struct tu_shader *fsh = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   const struct ir3_shader_variant *fv = fsh ? fsh->variant : NULL;
+   char fs12[16];
+   pons_rt_name12(fs12, fv);
+   bool is_start = !strncmp(fs12, s_rt.start, strlen(s_rt.start));
+   if (s_rt.state == 0 && !is_start)
+      return;
+   pthread_mutex_lock(&s_rt.mtx);
+   if (is_start)
+      s_rt.pfx_seen = true;
+   if (s_rt.state == 0 && is_start) {
+      if (s_rt.starts++ >= s_rt.skip) {
+         s_rt.state = 1;
+         fprintf(stderr, "[TU_RES_TRACE] armed at start match #%u (frame %llu)\n",
+                 s_rt.starts, (unsigned long long)s_rt.frame);
+      }
+   }
+   if (s_rt.state != 1) {
+      pthread_mutex_unlock(&s_rt.mtx);
+      return;
+   }
+   if (++s_rt.ops >= s_rt.max_ops)
+      s_rt.state = 2;   /* this op is still logged */
+
+   const struct tu_shader *vsh = cmd->state.shaders[MESA_SHADER_VERTEX];
+   char vs12[16];
+   pons_rt_name12(vs12, vsh ? vsh->variant : NULL);
+   uint32_t mask = 0;
+   for (unsigned st = MESA_SHADER_VERTEX; st <= MESA_SHADER_FRAGMENT; st++)
+      if (cmd->state.shaders[st])
+         mask |= cmd->state.shaders[st]->active_desc_sets;
+
+   std::string body;
+   body.reserve(1024);
+   pons_rt_appendf(body, "DRAW\t%s\t%s\tdc=%u;indexed=%d;cnt=%u;lvl=%s;sets=0x%x",
+                   fs12, vs12, cmd->state.rp.drawcall_count, indexed ? 1 : 0, draw_count,
+                   cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY ? "P" : "S", mask);
+   if (fv && fv->name && fv->name[0])
+      pons_rt_appendf(body, ";fsname=%.40s", fv->name);
+   {
+      /* blend / write mask / viewport: lets the analyzer treat a LOAD render
+       * target that is fully overwritten (1 full-screen no-blend draw) as dead. */
+      const struct vk_dynamic_graphics_state *dy = &cmd->vk.dynamic_graphics_state;
+      uint32_t bmask = 0;
+      std::string wm;
+      for (uint32_t i = 0; i < MIN2(dy->cb.attachment_count, 8u); i++) {
+         if (dy->cb.attachments[i].blend_enable)
+            bmask |= 1u << i;
+         pons_rt_appendf(wm, "%s%x", i ? "," : "", (unsigned)dy->cb.attachments[i].write_mask);
+      }
+      pons_rt_appendf(body, ";blend=0x%x;wm=%s;a2c=%d", bmask, wm.empty() ? "-" : wm.c_str(),
+                      dy->ms.alpha_to_coverage_enable ? 1 : 0);
+      if (dy->vp.viewport_count > 0) {
+         const VkViewport &v = dy->vp.viewports[0];
+         pons_rt_appendf(body, ";vp=%.0fx%.0f+%.0f+%.0f", v.width, v.height, v.x, v.y);
+      }
+      if (dy->vp.scissor_count > 0) {
+         const VkRect2D &sc = dy->vp.scissors[0];
+         pons_rt_appendf(body, ";sc=%ux%u+%d+%d", sc.extent.width, sc.extent.height,
+                         sc.offset.x, sc.offset.y);
+      }
+   }
+   pons_rt_push_consts(body, cmd);
+   body += "\t";
+   pons_rt_descs_locked<CHIP>(body, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask);
+
+   PonsRtPending &p = s_rt.pending[(const void *)cmd];
+   if (!p.draws)
+      snprintf(p.fs, sizeof(p.fs), "%s", fs12);
+   p.draws++;
+   p.lines += body;
+   p.lines += '\n';
+   pthread_mutex_unlock(&s_rt.mtx);
+}
+
+/* tu_dispatch hook. */
+template <chip CHIP>
+static void
+pons_rt_dispatch(struct tu_cmd_buffer *cmd, const uint32_t *blocks, bool indirect, bool lpac)
+{
+   if (s_rt.state != 1)
+      return;
+   pthread_mutex_lock(&s_rt.mtx);
+   if (s_rt.state != 1) {
+      pthread_mutex_unlock(&s_rt.mtx);
+      return;
+   }
+   if (++s_rt.ops >= s_rt.max_ops)
+      s_rt.state = 2;
+   const struct tu_shader *csh = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   const struct ir3_shader_variant *cv = csh ? csh->variant : NULL;
+   char cs12[16];
+   pons_rt_name12(cs12, cv);
+   uint32_t mask = csh ? csh->active_desc_sets : 0;
+   std::string body;
+   body.reserve(1024);
+   pons_rt_appendf(body, "DISPATCH\t%s\t%.12s\tgrid=%ux%ux%u;local=%ux%ux%u;indirect=%d;lpac=%d;sets=0x%x",
+                   cs12, cv ? cv->blake3_str : "-",
+                   indirect ? 0 : blocks[0], indirect ? 0 : blocks[1], indirect ? 0 : blocks[2],
+                   cv ? cv->local_size[0] : 0, cv ? cv->local_size[1] : 0, cv ? cv->local_size[2] : 0,
+                   indirect ? 1 : 0, lpac ? 1 : 0, mask);
+   if (cv && cv->name && cv->name[0])
+      pons_rt_appendf(body, ";csname=%.40s", cv->name);
+   pons_rt_push_consts(body, cmd);
+   body += "\t";
+   pons_rt_descs_locked<CHIP>(body, cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mask);
+   pons_rt_emit_locked("-", body.data(), body.size());
+   fflush(s_rt.f ? s_rt.f : stderr);
+   pthread_mutex_unlock(&s_rt.mtx);
+}
+
+/* tu_cmd_render hook (primary, end of render pass): frame counter, RP header,
+ * then the buffered draw lines of this pass. */
+static void
+pons_rt_render(struct tu_cmd_buffer *cmd)
+{
+   const struct tu_framebuffer *fb = cmd->state.framebuffer;
+   const struct tu_render_pass *pass = cmd->state.pass;
+   pthread_mutex_lock(&s_rt.mtx);
+   uint32_t max_c = 0;
+   if (pass)
+      for (uint32_t sp = 0; sp < pass->subpass_count; sp++)
+         max_c = MAX2(max_c, pass->subpasses[sp].color_count);
+   if (fb && (uint64_t)fb->width * fb->height >= 2000000ull && max_c >= 4 && s_rt.pfx_seen) {
+      s_rt.frame++;
+      s_rt.pfx_seen = false;
+   }
+   auto it = s_rt.pending.find((const void *)cmd);
+   bool have = it != s_rt.pending.end() && !it->second.lines.empty();
+   if (!have && s_rt.state != 1) {
+      if (it != s_rt.pending.end())
+         s_rt.pending.erase(it);
+      pthread_mutex_unlock(&s_rt.mtx);
+      return;
+   }
+   uint64_t rp = ++s_rt.rp_seq;
+   char rps[24];
+   snprintf(rps, sizeof(rps), "%llu", (unsigned long long)rp);
+   const VkRect2D ra = cmd->state.render_areas[0];
+   std::string body;
+   body.reserve(1024);
+   pons_rt_appendf(body, "RP\t%s\t-\tfb=%ux%u;layers=%u;ra=%ux%u+%d+%d;subpasses=%u;atts=%u;draws=%u",
+                   have ? it->second.fs : "-",
+                   fb ? fb->width : 0, fb ? fb->height : 0, fb ? fb->layers : 0,
+                   ra.extent.width, ra.extent.height, ra.offset.x, ra.offset.y,
+                   pass ? pass->subpass_count : 0, pass ? pass->attachment_count : 0,
+                   have ? it->second.draws : 0);
+   body += "\t";
+   for (uint32_t a = 0; pass && a < pass->attachment_count; a++) {
+      const struct tu_render_pass_attachment *att = &pass->attachments[a];
+      char role[16] = "x";
+      for (uint32_t sp = 0; sp < pass->subpass_count; sp++) {
+         const struct tu_subpass *sub = &pass->subpasses[sp];
+         for (uint32_t c = 0; c < sub->color_count; c++)
+            if (sub->color_attachments[c].attachment == a)
+               snprintf(role, sizeof(role), "c%u", c);
+         if (sub->depth_stencil_attachment.attachment == a)
+            snprintf(role, sizeof(role), "ds");
+         if (sub->resolve_attachments)
+            for (uint32_t c = 0; c < sub->resolve_count; c++)
+               if (sub->resolve_attachments[c].attachment == a)
+                  snprintf(role, sizeof(role), "r%u", c);
+      }
+      const struct tu_image_view *iv =
+         cmd->state.attachments ? cmd->state.attachments[a] : NULL;
+      pons_rt_appendf(body, "%satt%u=%s:va=0x%llx:fmt=%s:l=%d:s=%d:clr=0x%x:ls=%d:ss=%d:samples=%u",
+                      a ? " " : "", a, role,
+                      (unsigned long long)(iv ? iv->view.base_addr : 0),
+                      pons_rt_fmt(att->format), att->load ? 1 : 0, att->store ? 1 : 0,
+                      (unsigned)att->clear_mask, att->load_stencil ? 1 : 0,
+                      att->store_stencil ? 1 : 0, (unsigned)att->samples);
+      if (iv)
+         pons_rt_appendf(body, ":vdim=%ux%u", iv->view.width, iv->view.height);
+      pons_rt_image_str(body, iv ? iv->image : NULL);
+   }
+   pons_rt_emit_locked(rps, body.data(), body.size());
+   if (have) {
+      const std::string &L = it->second.lines;
+      size_t pos = 0;
+      while (pos < L.size()) {
+         size_t nl = L.find('\n', pos);
+         if (nl == std::string::npos)
+            nl = L.size();
+         if (nl > pos)
+            pons_rt_emit_locked(rps, L.data() + pos, nl - pos);
+         pos = nl + 1;
+      }
+   }
+   if (it != s_rt.pending.end())
+      s_rt.pending.erase(it);
+   if (s_rt.f)
+      fflush(s_rt.f);
+   pthread_mutex_unlock(&s_rt.mtx);
+}
+
+/* vkCmdExecuteCommands (RENDER_PASS_CONTINUE secondaries): move draw lines. */
+static void
+pons_rt_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *secondary)
+{
+   pthread_mutex_lock(&s_rt.mtx);
+   auto it = s_rt.pending.find((const void *)secondary);
+   if (it != s_rt.pending.end()) {
+      if (!it->second.lines.empty()) {
+         PonsRtPending &p = s_rt.pending[(const void *)cmd];
+         if (!p.draws)
+            snprintf(p.fs, sizeof(p.fs), "%s", it->second.fs);
+         p.draws += it->second.draws;
+         p.lines += it->second.lines;
+      }
+      s_rt.pending.erase((const void *)secondary);
+   }
+   pthread_mutex_unlock(&s_rt.mtx);
+}
+
+/* vkBeginCommandBuffer: drop stale lines of a re-recorded command buffer. */
+static void
+pons_rt_cmd_begin(struct tu_cmd_buffer *cmd)
+{
+   pthread_mutex_lock(&s_rt.mtx);
+   s_rt.pending.erase((const void *)cmd);
+   pthread_mutex_unlock(&s_rt.mtx);
+}
+
+/* Transfers (tu_clear_blit.cc): written immediately, not counted in ops. */
+void
+pons_rt_xfer(struct tu_cmd_buffer *cmd, const char *op,
+             const struct tu_image *src, const struct tu_image *dst)
+{
+   if (__builtin_expect(cmd->pons_c4.armed, 0))   /* PONS v128 C4 */
+      pons_c4_on_xfer(cmd, src, dst);
+   if (__builtin_expect(cmd->pons_c2.skip_on, 0))   /* PONS v129 C2h */
+      pons_c2h_on_xfer(cmd, op, src, dst);
+   if (!pons_rt_on() || s_rt.state != 1)
+      return;
+   pthread_mutex_lock(&s_rt.mtx);
+   if (s_rt.state == 1) {
+      std::string body;
+      pons_rt_appendf(body, "%s\t-\t-\tin_rp=%d\t", op, cmd->state.pass ? 1 : 0);
+      if (src) {
+         body += "src=X";
+         pons_rt_image_str(body, src);
+      }
+      if (dst) {
+         body += src ? " dst=X" : "dst=X";
+         pons_rt_image_str(body, dst);
+      }
+      pons_rt_emit_locked("-", body.data(), body.size());
+   }
+   pthread_mutex_unlock(&s_rt.mtx);
+}
+/* ==== end PONS v121 G1 ====================================================== */
+
+static void
+tu_clean_all_pending(struct tu_cache_state *cache);
+
 template <chip CHIP>
 void
 tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
               const VkOffset2D *fdm_offsets)
 {
+   if (__builtin_expect(!cmd_buffer->lpac_sealed, 0))
+      tu_lpac_seal(cmd_buffer);
+   if (__builtin_expect(PONS_FUSE_WATCH(cmd_buffer), 0)) {
+      pons_lpac_trace(cmd_buffer, "RP");
+      if (pons_lpac_log_enabled())
+         cmd_buffer->lpac_trace_done = true;
+   }
+
+   if (__builtin_expect(pons_lpac_mode() >= 2 && cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                        cmd_buffer->state.pass && cmd_buffer->state.framebuffer, 0)) {
+      const struct tu_framebuffer *fb = cmd_buffer->state.framebuffer;
+      const struct tu_render_pass *pass = cmd_buffer->state.pass;
+      uint64_t fb_px = (uint64_t)fb->width * fb->height;
+      uint32_t col = pass->subpass_count > 0 ? pass->subpasses[0].color_count : 0;
+      uint32_t dep_att = pass->subpass_count > 0 ? pass->subpasses[0].depth_stencil_attachment.attachment : VK_ATTACHMENT_UNUSED;
+      bool has_dep = (dep_att != VK_ATTACHMENT_UNUSED);
+      VkFormat dep_fmt = (has_dep && dep_att < pass->attachment_count) ? pass->attachments[dep_att].format : VK_FORMAT_UNDEFINED;
+      VkFormat col0_fmt = (col > 0 && pass->attachment_count > 0) ? pass->attachments[0].format : VK_FORMAT_UNDEFINED;
+      uint32_t draws = cmd_buffer->state.rp.drawcall_count;
+
+      if (has_dep && draws > 0 &&
+          (dep_fmt == VK_FORMAT_D32_SFLOAT || dep_fmt == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
+         cmd_buffer->has_3d_scene_depth_rp = true;
+      }
+
+      if (fb_px >= 2000000ull && col >= 4) {
+         cmd_buffer->device->lpac_frame_stage = 1;
+      } else if (cmd_buffer->device->lpac_frame_stage >= 1 && cmd_buffer->device->lpac_frame_stage < 3 &&
+                 fb_px >= 2000000ull && col == 1 && has_dep &&
+                 col0_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && draws > 0) {
+         cmd_buffer->device->lpac_frame_stage = 2;
+      } else if (cmd_buffer->device->lpac_frame_stage == 2 &&
+                 cmd_buffer->postfx_split_entry == 0 &&
+                 !(cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+                 fb_px >= 2000000ull && col == 1 && !has_dep &&
+                 col0_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && draws == 1) {
+         /* Exact boundary before Frame N 19ms pure screen-space Post-FX chain (e5f27646..Present) */
+         tu_clean_all_pending(&cmd_buffer->state.cache);
+         cmd_buffer->state.cache.flush_bits |=
+            TU_CMD_FLAG_CCU_CLEAN_COLOR | TU_CMD_FLAG_CCU_CLEAN_DEPTH |
+            TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_WAIT_FOR_IDLE;
+         tu_emit_cache_flush<CHIP>(cmd_buffer);
+         tu_cs_end(&cmd_buffer->cs);
+         cmd_buffer->postfx_split_entry = cmd_buffer->cs.entry_count;
+         tu_cs_begin(&cmd_buffer->cs);
+         tu6_reinit_split_cs<CHIP>(cmd_buffer, &cmd_buffer->cs);
+         cmd_buffer->device->lpac_frame_stage = 3;
+      }
+   }
+
+   if (__builtin_expect(pons_rt_on(), 0))   /* PONS v121 G1 */
+      pons_rt_render(cmd_buffer);
+
    if (cmd_buffer->state.rp.has_tess)
       tu6_lazy_emit_tessfactor_addr<CHIP>(cmd_buffer);
 
@@ -4281,10 +6027,51 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
    tu_occlusion_query_render_begin<CHIP>(cmd_buffer);
 
    tu_autotune::rp_ctx_t rp_ctx = NULL;
-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
+   bool is_sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
+   uint64_t rp_iova0 = 0, rp_iova1 = 0;
+   bool rp_timed = false;
+   if (__builtin_expect(pons_rp_timing_enabled(), 0)) {
+      if (pons_rp_timing_alloc(cmd_buffer, is_sysmem, &rp_iova0, &rp_iova1) != UINT32_MAX) {
+         tu_cs_emit_wfi(&cmd_buffer->cs);
+         cmd_buffer->cs.reg_to_mem(rp_iova0, CP_ALWAYS_ON_COUNTER(CHIP));
+         rp_timed = true;
+      }
+   }
+   if (__builtin_expect(pons_wf_enabled(), 0) && cmd_buffer->state.pass && cmd_buffer->state.framebuffer) {
+      uint64_t fb_px = (uint64_t)cmd_buffer->state.framebuffer->width * cmd_buffer->state.framebuffer->height;
+      uint32_t max_c = 0;
+      for (uint32_t sp = 0; sp < cmd_buffer->state.pass->subpass_count; sp++)
+         if (cmd_buffer->state.pass->subpasses[sp].color_count > max_c)
+            max_c = cmd_buffer->state.pass->subpasses[sp].color_count;
+      if (fb_px >= 2000000ull && max_c >= 4)
+         pons_wf_mark_battle_frame();
+   }
+   uint64_t wf_rp_i0 = 0, wf_rp_i1 = 0;
+   bool wf_rp_timed = false;
+   if (__builtin_expect(pons_wf_enabled(), 0)) {
+      uint32_t wf_rp_tag = cmd_buffer->state.framebuffer ?
+         ((cmd_buffer->state.framebuffer->width << 16) |
+          (cmd_buffer->state.framebuffer->height & 0xffffu)) : 0u;
+      if (pons_wf_alloc(cmd_buffer->device, PONS_WF_RENDER_PASS, wf_rp_tag, is_sysmem ? 0 : 1, &wf_rp_i0, &wf_rp_i1)) {
+         tu_cs_emit_wfi(&cmd_buffer->cs);
+         cmd_buffer->cs.reg_to_mem(wf_rp_i0, CP_ALWAYS_ON_COUNTER(CHIP));
+         wf_rp_timed = true;
+      }
+   }
+   cmd_buffer->state.wf_in_rp = true;
+   if (is_sysmem)
       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
    else
       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+   cmd_buffer->state.wf_in_rp = false;
+   if (__builtin_expect(wf_rp_timed, 0)) {
+      tu_cs_emit_wfi(&cmd_buffer->cs);
+      cmd_buffer->cs.reg_to_mem(wf_rp_i1, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
+   if (__builtin_expect(rp_timed, 0)) {
+      tu_cs_emit_wfi(&cmd_buffer->cs);
+      cmd_buffer->cs.reg_to_mem(rp_iova1, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
 
    tu_occlusion_query_render_end<CHIP>(cmd_buffer);
 }
@@ -4365,6 +6152,7 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
    }
 
    tu_cs_init_ib1(&cmd_buffer->cs, device, TU_CS_MODE_GROW, 4096, "cmd cs");
+   tu_cs_init_ib1(&cmd_buffer->lpac_cs, device, TU_CS_MODE_GROW, 4096, "lpac cs");
    tu_cs_init(&cmd_buffer->draw_cs, device, TU_CS_MODE_GROW, 4096, "draw cs");
    tu_cs_init(&cmd_buffer->tile_store_cs, device, TU_CS_MODE_GROW, 2048, "tile store cs");
    tu_cs_init(&cmd_buffer->draw_epilogue_cs, device, TU_CS_MODE_GROW, 4096, "draw epilogue cs");
@@ -4387,6 +6175,7 @@ tu_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd_buffer)
       container_of(vk_cmd_buffer, struct tu_cmd_buffer, vk);
 
    tu_cs_finish(&cmd_buffer->cs);
+   tu_cs_finish(&cmd_buffer->lpac_cs);
    tu_cs_finish(&cmd_buffer->draw_cs);
    tu_cs_finish(&cmd_buffer->tile_store_cs);
    tu_cs_finish(&cmd_buffer->draw_epilogue_cs);
@@ -4474,6 +6263,16 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
     }
 
    tu_cs_reset(&cmd_buffer->cs);
+   tu_cs_reset(&cmd_buffer->lpac_cs);
+   cmd_buffer->lpac_bound_shader = NULL;
+   cmd_buffer->lpac_dispatches = 0;
+   cmd_buffer->lpac_copy_ops = 0;
+   cmd_buffer->lpac_total_wgs = 0;
+   cmd_buffer->postfx_split_entry = 0;
+   cmd_buffer->lpac_active = false;
+   cmd_buffer->lpac_started = false;
+   cmd_buffer->lpac_sealed = true;
+   cmd_buffer->has_3d_scene_depth_rp = false;
    tu_cs_reset(&cmd_buffer->draw_cs);
    tu_cs_reset(&cmd_buffer->tile_store_cs);
    tu_cs_reset(&cmd_buffer->draw_epilogue_cs);
@@ -4583,16 +6382,52 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
    cmd_buffer->vk.dynamic_graphics_state.ms.sample_locations = &cmd_buffer->state.sl;
    cmd_buffer->state.index_size = 0xff; /* dirty restart index */
    cmd_buffer->state.gmem_layout = TU_GMEM_LAYOUT_COUNT; /* dirty value */
+   bool is_secondary = (cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+   cmd_buffer->state.transfer_ccu_dirty = is_secondary;
+   cmd_buffer->state.buf_transfer_ccu_dirty = is_secondary;
+   cmd_buffer->state.cs_buf_uche_dirty = is_secondary;
 
    tu_cache_init(&cmd_buffer->state.cache);
    tu_cache_init(&cmd_buffer->state.renderpass_cache);
    cmd_buffer->usage_flags = pBeginInfo->flags;
+
+   cmd_buffer->lpac_bound_shader = NULL;
+   cmd_buffer->lpac_dispatches = 0;
+   cmd_buffer->lpac_copy_ops = 0;
+   cmd_buffer->lpac_total_wgs = 0;
+   cmd_buffer->postfx_split_entry = 0;
+   cmd_buffer->lpac_started = false;
+   cmd_buffer->has_3d_scene_depth_rp = false;
+   cmd_buffer->lpac_post_seal_disp = 0;
+   cmd_buffer->lpac_post_seal_wgs = 0;
+   cmd_buffer->lpac_seal_ra = 0;
+   cmd_buffer->lpac_ts_ops = 0;
+   cmd_buffer->lpac_trace_len = 0;
+   cmd_buffer->lpac_trace_done = false;
+   if (__builtin_expect(pons_rt_on(), 0))   /* PONS v121 G1 */
+      pons_rt_cmd_begin(cmd_buffer);
+   memset(&cmd_buffer->pons_c1, 0, sizeof(cmd_buffer->pons_c1));   /* PONS v122 C1 */
+   memset(&cmd_buffer->pons_c2, 0, sizeof(cmd_buffer->pons_c2));   /* PONS v127 C2 */
+   memset(&cmd_buffer->pons_c2b, 0, sizeof(cmd_buffer->pons_c2b));   /* PONS v130 C2b */
+   memset(&cmd_buffer->pons_c4, 0, sizeof(cmd_buffer->pons_c4));   /* PONS v128 C4 */
+   cmd_buffer->pons_gfx_pipeline = NULL;   /* PONS v129 C2h */
+   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       pons_lpac_mode() > 0 &&
+       !(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
+      cmd_buffer->lpac_active = true;
+      cmd_buffer->lpac_sealed = false;
+      tu_cs_begin(&cmd_buffer->lpac_cs);
+   } else {
+      cmd_buffer->lpac_active = false;
+      cmd_buffer->lpac_sealed = true;
+   }
 
    tu_cs_begin(&cmd_buffer->cs);
    tu_cs_begin(&cmd_buffer->draw_cs);
    tu_cs_begin(&cmd_buffer->draw_epilogue_cs);
 
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      pons_r2d_audit_add(PONS_R2D_CMDBUF_END, 1);
       if (u_trace_enabled(&cmd_buffer->device->trace_context)) {
          trace_start_cmd_buffer(&cmd_buffer->trace, &cmd_buffer->cs,
                                 cmd_buffer, tu_env_debug_as_string(),
@@ -4772,13 +6607,49 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    struct tu_cs cs;
 
-   cmd->state.max_vbs_bound = MAX2(
-      cmd->state.max_vbs_bound, firstBinding + bindingCount);
-
    if (pStrides) {
       vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding, bindingCount,
                                         pStrides);
    }
+
+   if (pons_vb_fast_enabled()) {
+      uint32_t new_max = MAX2(cmd->state.max_vbs_bound, firstBinding + bindingCount);
+      bool changed = (new_max != cmd->state.max_vbs_bound) || (cmd->state.vertex_buffers.size == 0 && new_max > 0);
+      cmd->state.max_vbs_bound = new_max;
+      for (uint32_t i = 0; i < bindingCount; i++) {
+         uint64_t new_base = 0;
+         uint32_t new_size = 0;
+         if (pBuffers[i] != VK_NULL_HANDLE) {
+            struct tu_buffer *buf = tu_buffer_from_handle(pBuffers[i]);
+            new_base = vk_buffer_address(&buf->vk, pOffsets[i]);
+            new_size = vk_buffer_range(&buf->vk, pOffsets[i], pSizes ? pSizes[i] : VK_WHOLE_SIZE);
+         }
+         if (cmd->state.vb[firstBinding + i].base != new_base ||
+             cmd->state.vb[firstBinding + i].size != new_size) {
+            cmd->state.vb[firstBinding + i].base = new_base;
+            cmd->state.vb[firstBinding + i].size = new_size;
+            changed = true;
+         }
+      }
+      if (pons_fast_stats_enabled()) {
+         uint64_t t = __sync_add_and_fetch(&g_pons_vb_tot, 1);
+         if (!changed) __sync_fetch_and_add(&g_pons_vb_skip, 1);
+         if ((t & 65535u) == 0u) {
+            fprintf(stderr, "[TU_FAST_STATS] vb=%llu (skip=%llu %.1f%%) desc=%llu (skip=%llu %.1f%%)\n",
+                    (unsigned long long)g_pons_vb_tot, (unsigned long long)g_pons_vb_skip,
+                    100.0 * g_pons_vb_skip / (g_pons_vb_tot ? g_pons_vb_tot : 1),
+                    (unsigned long long)g_pons_desc_tot, (unsigned long long)g_pons_desc_skip,
+                    100.0 * g_pons_desc_skip / (g_pons_desc_tot ? g_pons_desc_tot : 1));
+            fflush(stderr);
+         }
+      }
+      if (changed)
+         cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
+      return;
+   }
+
+   cmd->state.max_vbs_bound = MAX2(
+      cmd->state.max_vbs_bound, firstBinding + bindingCount);
 
    cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
    cmd->state.vertex_buffers.iova =
@@ -4861,7 +6732,8 @@ TU_GENX(tu_CmdBindIndexBuffer2KHR);
 template <chip CHIP>
 static void
 tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
-                         VkPipelineBindPoint bind_point)
+                         VkPipelineBindPoint bind_point,
+                         struct tu_cs *cs_override = NULL)
 {
    struct tu_descriptor_state *descriptors_state =
       tu_get_descriptors_state(cmd, bind_point);
@@ -4876,15 +6748,16 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
          1 + 2 * descriptors_state->max_sets_bound :
          0;
 
+      unsigned sp_upd_sz = (CHIP >= A8XX && pons_desc_fast_enabled() >= 2) ? 0u : 2u;
       if (CHIP == A6XX) {
          cmd->state.desc_sets =
             tu_cs_draw_state(&cmd->sub_cs, &state_cs,
-                             2 + 2 * bindless_pkt_size +
+                             sp_upd_sz + 2 * bindless_pkt_size +
                              (descriptors_state->max_dynamic_offset_size ? 6 : 0));
       } else {
          cmd->state.desc_sets =
             tu_cs_draw_state(&cmd->sub_cs, &state_cs,
-                             2 + bindless_pkt_size +
+                             sp_upd_sz + bindless_pkt_size +
                              (descriptors_state->max_dynamic_offset_size ? 3 : 0));
       }
       cs = &state_cs;
@@ -4894,7 +6767,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
       sp_bindless_base_reg = __SP_CS_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
       hlsq_bindless_base_reg = REG_A6XX_HLSQ_CS_BINDLESS_BASE(0);
 
-      cs = &cmd->cs;
+      cs = cs_override ? cs_override : &cmd->cs;
    }
 
    if (descriptors_state->max_sets_bound > 0) {
@@ -4921,10 +6794,12 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
       }
    }
 
-   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
-      .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
-      .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
-   ));
+   if (!(CHIP >= A8XX && pons_desc_fast_enabled() >= 2)) {
+      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+         .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
+         .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
+      ));
+   }
 
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       assert(cs->cur == cs->end); /* validate draw state size */
@@ -4966,6 +6841,10 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
    struct tu_descriptor_state *descriptors_state =
       tu_get_descriptors_state(cmd, bind_point);
 
+   bool desc_fast = (pons_desc_fast_enabled() >= 1);
+   bool sets_changed = (info->firstSet + info->descriptorSetCount > descriptors_state->max_sets_bound);
+   bool dyn_changed = false;
+   bool need_shader_consts = false;
    descriptors_state->max_sets_bound =
       MAX2(descriptors_state->max_sets_bound,
            info->firstSet + info->descriptorSetCount);
@@ -4980,20 +6859,27 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
       unsigned idx = i + info->firstSet;
       VK_FROM_HANDLE(tu_descriptor_set, set, info->pDescriptorSets[i]);
 
-      descriptors_state->sets[idx] = set;
-      descriptors_state->set_iova[idx] = set ?
-         (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
+      uint64_t new_iova = set ? (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
+      if (descriptors_state->sets[idx] != set || descriptors_state->set_iova[idx] != new_iova) {
+         sets_changed = true;
+         descriptors_state->sets[idx] = set;
+         descriptors_state->set_iova[idx] = new_iova;
+      }
 
       /* Compute consts are emitted on every dispatch. */
       if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
-          cmd->state.program->uses_bindless_base_addrs)
-         cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+          cmd->state.program->uses_bindless_base_addrs) {
+         if (!desc_fast) cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+         else need_shader_consts = true;
+      }
 
       if (!set)
          continue;
 
-      if (set->layout->has_inline_uniforms)
-         cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+      if (set->layout->has_inline_uniforms) {
+         if (!desc_fast) cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+         else need_shader_consts = true;
+      }
 
       if (!set->layout->dynamic_offset_size)
          continue;
@@ -5008,6 +6894,10 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
             for (unsigned k = 0; k < binding->array_size; k++, dyn_idx++) {
                assert(dyn_idx < info->dynamicOffsetCount);
                uint32_t offset = info->pDynamicOffsets[dyn_idx];
+               uint32_t saved_prev[16];
+               bool small_chk = desc_fast && !dyn_changed && binding->size <= sizeof(saved_prev);
+               if (small_chk) memcpy(saved_prev, dst, binding->size);
+               else dyn_changed = true;
                memcpy(dst, src, binding->size);
 
                if (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
@@ -5070,6 +6960,8 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
                   }
                }
 
+               if (small_chk && memcmp(saved_prev, dst, binding->size) != 0)
+                  dyn_changed = true;
                dst += binding->size / 4;
                src += binding->size / 4;
             }
@@ -5082,27 +6974,44 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
    assert(dyn_idx == info->dynamicOffsetCount);
 
    if (dynamic_offset_offset) {
-      descriptors_state->max_dynamic_offset_size =
-         MAX2(descriptors_state->max_dynamic_offset_size, dynamic_offset_offset);
-
-      /* allocate and fill out dynamic descriptor set */
-      struct tu_cs_memory dynamic_desc_set;
-      int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
-      VkResult result =
-         tu_cs_alloc(&cmd->sub_cs,
-                     descriptors_state->max_dynamic_offset_size /
-                     (4 * FDL6_TEX_CONST_DWORDS),
-                     FDL6_TEX_CONST_DWORDS, &dynamic_desc_set);
-      if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd->vk, result);
-         return;
+      if (dynamic_offset_offset > descriptors_state->max_dynamic_offset_size) {
+         descriptors_state->max_dynamic_offset_size = dynamic_offset_offset;
+         dyn_changed = true;
       }
+      int reserved_set_idx = cmd->device->physical_device->reserved_set_idx;
+      if (descriptors_state->set_iova[reserved_set_idx] == 0)
+         dyn_changed = true;
 
-      memcpy(dynamic_desc_set.map, descriptors_state->dynamic_descriptors,
-             descriptors_state->max_dynamic_offset_size);
-      assert(reserved_set_idx >= 0); /* reserved set must be bound */
-      descriptors_state->set_iova[reserved_set_idx] = dynamic_desc_set.iova | BINDLESS_DESCRIPTOR_64B;
+      if (!desc_fast || dyn_changed) {
+         /* allocate and fill out dynamic descriptor set */
+         struct tu_cs_memory dynamic_desc_set;
+         VkResult result =
+            tu_cs_alloc(&cmd->sub_cs,
+                        descriptors_state->max_dynamic_offset_size /
+                        (4 * FDL6_TEX_CONST_DWORDS),
+                        FDL6_TEX_CONST_DWORDS, &dynamic_desc_set);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return;
+         }
+
+         memcpy(dynamic_desc_set.map, descriptors_state->dynamic_descriptors,
+                descriptors_state->max_dynamic_offset_size);
+         assert(reserved_set_idx >= 0); /* reserved set must be bound */
+         descriptors_state->set_iova[reserved_set_idx] = dynamic_desc_set.iova | BINDLESS_DESCRIPTOR_64B;
+      }
    }
+
+   bool any_desc_change = sets_changed || dyn_changed;
+   if (pons_fast_stats_enabled()) {
+      __sync_add_and_fetch(&g_pons_desc_tot, 1);
+      if (desc_fast && !any_desc_change) __sync_fetch_and_add(&g_pons_desc_skip, 1);
+   }
+   if (desc_fast && !any_desc_change)
+      return;
+
+   if (desc_fast && need_shader_consts)
+      cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
 
    tu_dirty_desc_sets(cmd, bind_point);
 }
@@ -5161,6 +7070,9 @@ tu_set_descriptor_buffer_offsets(
          (cmd->state.descriptor_buffer_iova[info->pBufferIndices[i]] +
           info->pOffsets[i]) |
          BINDLESS_DESCRIPTOR_64B;
+      /* PONS v129c: the reader scans cannot read it */
+      cmd->pons_c2.dbuf_mask[bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? 0 : 1] |=
+         1u << idx;
 
       /* Compute consts are emitted on every dispatch. */
       if ((bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.program &&
@@ -5540,11 +7452,1931 @@ tu_clean_all_pending(struct tu_cache_state *cache)
    cache->pending_flush_bits &= ~TU_CMD_FLAG_ALL_CLEAN;
 }
 
+/* ==== PONS v122 C1: CAS (0547_cs) -> tonemap (0548_fs) fusion, command side ===
+ * Everything is behind pons_c1_mode() (TU_FUSE_CAS=1|2|9, default 0).
+ *  - Primary, CAS dispatch (tu_shader::pons_c1_kind == 1, local 64x1x1, grid =
+ *    (W/16, H/16, 1), t0 = 11_11_10_FLOAT WxH, u0 = 16_16_16_16_FLOAT WxH):
+ *    recorded in place, wrapped in CP_COND_REG_EXEC on predicate bit
+ *    PONS_C1_PRED_CS.  The bit is set right before by a CP_REG_TEST(PRED_UPDATE)
+ *    whose value dword stays host-patchable until submit (default: run).
+ *    So "deferral" needs no replay/snapshot: the dispatch is materialised by
+ *    simply leaving the value alone.
+ *  - Secondary, tonemap draw (FS carries C1 data, armed u0 bound as exactly one
+ *    sampled image of the FS -- PONS v126: found by base iova in any bound set,
+ *    merged or GPL independent-sets layout -- first draw, full-screen viewport,
+ *    1 RGBA8 RT): fused FS variant per (set, desc) of u0; emitted twice, original
+ *    under PONS_C1_PRED_ORIG, fused (FS variant + CAS descriptor set at
+ *    bindless set S) under PONS_C1_PRED_FUSED.
+ *  - Primary vkCmdExecuteCommands: sets ORIG/FUSED right before the secondary.
+ *    FUSED only if: nothing but barriers was recorded between the dispatch and
+ *    vkCmdBeginRendering, the RP is 1 x RGBA8 WxH, the secondary claimed this
+ *    very dispatch, it holds exactly one app draw and is the pass's only
+ *    secondary.  Then (modes 1/2) the dispatch value is patched to 0 (skip).
+ *    Otherwise ORIG: exact original command stream behaviour.
+ */
+#include <cmath>
+#include <mutex>
+
+#define PONS_C1_PRED_CS    26u
+#define PONS_C1_PRED_ORIG  27u
+#define PONS_C1_PRED_FUSED 28u
+
+static struct {
+   std::mutex mtx;
+   bool valid, claimed;
+   uint64_t seq, next_seq;
+   uint64_t u0_va, t0_va, set_iova;
+   uint32_t W, H;
+   uint64_t fused, materialised;
+} s_c1a;
+
+static bool pons_c1_g2_want(uint32_t *sample, uint32_t key);
+static void pons_c1_g2_poll(struct tu_device *dev);
+void pons_c1_g2_after_rp(struct tu_cmd_buffer *cmd);
+
+static void
+pons_c1_decision(struct tu_cmd_buffer *cmd, bool fused, const char *why)
+{
+   uint64_t f, m;
+   {
+      std::lock_guard<std::mutex> g(s_c1a.mtx);
+      if (fused)
+         s_c1a.fused++;
+      else
+         s_c1a.materialised++;
+      f = s_c1a.fused;
+      m = s_c1a.materialised;
+      if (s_c1a.seq == cmd->pons_c1.seq)
+         s_c1a.valid = false;
+   }
+   if (pons_c1_log_on())
+      fprintf(stderr, "[TU_FUSE_CAS] cas#%llu %s%s%s (fused=%llu materialised=%llu)\n",
+              (unsigned long long) cmd->pons_c1.seq,
+              fused ? "FUSED v" : "MATERIALISED",
+              fused ? (cmd->pons_c1.why ? cmd->pons_c1.why : "") : ": ",
+              fused ? "" : (why ? why : "?"),
+              (unsigned long long) f, (unsigned long long) m);
+}
+
+/* Primary, render pass instance begins. */
+static void
+pons_c1_on_begin_rendering(struct tu_cmd_buffer *cmd, const VkRenderingInfo *ri)
+{
+   if (!cmd->pons_c1.armed || cmd->pons_c1.decided || cmd->pons_c1.force)
+      return;
+   if (cmd->pons_c1.rp_seen) {
+      cmd->pons_c1.decided = true;
+      pons_c1_decision(cmd, false, cmd->pons_c1.why ? cmd->pons_c1.why :
+                       "tonemap not executed in the first render pass after the CAS");
+      return;
+   }
+   cmd->pons_c1.rp_seen = true;
+   cmd->pons_c1.rp_ok = false;
+   const uint32_t W = cmd->pons_c1.W, H = cmd->pons_c1.H;
+   const char *why = NULL;
+   /* PONS v122c: allowed between CAS and tonemap RP: barriers and the end of
+    * the engine profiler pipeline-statistics query that wraps the dispatch
+    * (only its CS-invocation count changes when the CAS is fused). */
+   bool pons_btw_ok = cmd->pons_c1.nbtw <= 8;
+   for (uint32_t i = 0; pons_btw_ok && i < cmd->pons_c1.nbtw; i++) {
+      const char *t = cmd->pons_c1.btw[i];
+      if (!(t[0] == 'B' || t[0] == 'L' || !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+            !strcmp(t, "TS")))
+         pons_btw_ok = false;
+   }
+   if (!pons_btw_ok)
+      why = "commands other than barriers between CAS and render pass";
+   if (why && pons_c1_log_on()) {
+      fprintf(stderr, "[TU_FUSE_CAS] between: n=%u dw=%ld entries=%u->%u ops:",
+              cmd->pons_c1.nbtw,
+              (long)(cmd->cs.entry_count == cmd->pons_c1.cs_mark_entries ? (cmd->cs.cur - cmd->pons_c1.cs_mark) : -1),
+              cmd->pons_c1.cs_mark_entries, cmd->cs.entry_count);
+      for (uint32_t i = 0; i < cmd->pons_c1.nbtw && i < 8; i++)
+         fprintf(stderr, " %s", cmd->pons_c1.btw[i]);
+      fprintf(stderr, "\n");
+   }
+   else if (!(ri->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
+            (ri->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+      why = "render pass flags";
+   else if (ri->colorAttachmentCount != 1 || ri->layerCount != 1 || ri->viewMask)
+      why = "render pass attachment count / layers";
+   else if ((ri->pDepthAttachment && ri->pDepthAttachment->imageView) ||
+            (ri->pStencilAttachment && ri->pStencilAttachment->imageView))
+      why = "render pass has depth/stencil";
+   else if (ri->renderArea.offset.x || ri->renderArea.offset.y ||
+            ri->renderArea.extent.width != W || ri->renderArea.extent.height != H)
+      why = "render area != CAS extent";
+   else {
+      const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[0];
+      VK_FROM_HANDLE(tu_image_view, iv, a->imageView);
+      if (!iv || iv->vk.format != VK_FORMAT_R8G8B8A8_UNORM ||
+          iv->vk.extent.width != W || iv->vk.extent.height != H ||
+          iv->image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+          a->resolveMode != VK_RESOLVE_MODE_NONE)
+         why = "colour attachment is not RGBA8_UNORM WxH 1x";
+   }
+   cmd->pons_c1.why = why;
+   cmd->pons_c1.rp_ok = why == NULL;
+}
+
+/* Primary, just before a RENDER_PASS_CONTINUE secondary with C1 regions is
+ * added to draw_cs. */
+static void
+pons_c1_on_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec,
+                uint32_t count)
+{
+   bool fused = false;
+   if (cmd->pons_c1.force) {
+      fused = cmd->pons_c1.force == 2;
+   } else if (cmd->pons_c1.armed && !cmd->pons_c1.decided) {
+      const char *why = NULL;
+      cmd->pons_c1.decided = true;
+      if (!cmd->pons_c1.rp_ok)
+         why = cmd->pons_c1.why ? cmd->pons_c1.why : "render pass check failed";
+      else if (sec->pons_c1.claim_seq != cmd->pons_c1.seq)
+         why = "tonemap secondary was recorded against another CAS dispatch";
+      else if (count != 1)
+         why = "more than one secondary in the tonemap pass";
+      else if (sec->state.rp.drawcall_count != 2)
+         why = "tonemap secondary holds other draws";
+      else if (pons_c1_mode() == 9) {
+         why = "G2 mode: original path";
+         uint32_t sample;
+         /* PONS v126: G2 key = layout kind + where the FS reads u0 */
+         const uint32_t key = (uint32_t) sec->pons_c1.lay_indep << 24 |
+                              (uint32_t) sec->pons_c1.tex_set << 16 |
+                              sec->pons_c1.tex_desc;
+         if (pons_c1_g2_want(&sample, key)) {
+            cmd->pons_c1.g2_sec = sec;
+            cmd->pons_c1.g2_sample = sample;
+            why = "G2 mode: original path + orig/fused scratch renders";
+         }
+      } else {
+         fused = true;
+      }
+      if (fused) {
+         *cmd->pons_c1.run_val = 0;   /* skip the CAS dispatch */
+         cmd->pons_c1.why = sec->pons_c1.variant == 1 ? "1 (safe, RGBA16F stored)"
+                                                       : "2 (aggressive)";
+      }
+      pons_c1_decision(cmd, fused, why);
+   }
+   tu7_set_pred_mask(&cmd->draw_cs,
+                     (1u << PONS_C1_PRED_ORIG) | (1u << PONS_C1_PRED_FUSED),
+                     fused ? (1u << PONS_C1_PRED_FUSED) : (1u << PONS_C1_PRED_ORIG));
+}
+
+static void
+pons_c1_on_end_cmdbuf(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->pons_c1.armed && !cmd->pons_c1.decided) {
+      cmd->pons_c1.decided = true;
+      pons_c1_decision(cmd, false, cmd->pons_c1.why ? cmd->pons_c1.why :
+                       "no tonemap pass before vkEndCommandBuffer");
+   }
+   cmd->pons_c1.armed = false;
+}
+/* ==== end PONS v122 C1 (common) =========================================== */
+
+/* ==== PONS v127 C2: bloom upsample -> bloom composite fusion, command side ==
+ * Everything is behind pons_c2_mode() (TU_FUSE_BLOOM=1|2|9, default 0).
+ *  - Secondary, producer draw (FS carries C2 producer data -- 6b5fcec3 --,
+ *    first draw of a render-pass secondary, 1 x B10G11R11 RT, full-screen
+ *    viewport WxH, 1x): recorded under predicate bit PONS_C2_PRED_PROD; the
+ *    iova of the set its FS reads is kept.
+ *  - Primary vkCmdExecuteCommands of it: CP_REG_TEST(PRED_UPDATE) sets PROD
+ *    right before the secondary; the value dword stays host-patchable until
+ *    submit (default: run).  The producer is armed when the pass is 1 x
+ *    B10G11R11 WxH (its RT base iova is remembered), the secondary is the
+ *    only one and holds just that draw.
+ *  - Secondary, consumer draw (FS carries C2 consumer data -- fadeed33 --,
+ *    first draw, 1 x B10G11R11 RT, full-screen WxH): the armed producer RT
+ *    must be exactly one sampled image of the bound sets (by iova, as C1);
+ *    emitted as ORIG (PONS_C2_PRED_ORIG), FUSED (PONS_C2_PRED_FUSED: fused FS
+ *    + producer set at bindless set S) [+ PROBE (PONS_C2_PRED_PROBE), G2].
+ *  - Primary: only barriers / query and event bookkeeping between the end of
+ *    the producer pass and the consumer pass; the consumer pass is the next
+ *    one, 1 x B10G11R11 WxH; its vkCmdExecuteCommands selects FUSED when the
+ *    secondary claimed this producer, holds only those regions and is the
+ *    pass's only secondary (mode 2 then patches the producer value to 0:
+ *    the producer draw is skipped, its RT is read by nothing else -- G1),
+ *    otherwise ORIG: the exact original command stream. */
+#define PONS_C2_PRED_PROD  22u
+#define PONS_C2_PRED_ORIG  23u
+#define PONS_C2_PRED_FUSED 24u
+#define PONS_C2_PRED_PROBE 25u
+
+static struct {
+   std::mutex mtx;
+   bool valid, claimed;
+   uint64_t seq, next_seq;
+   uint64_t rt_va, prod_id;
+   uint64_t set_iova[MAX_SETS];   /* PONS v127c: per producer set (prod_mask) */
+   uint32_t prod_mask;
+   bool prod_indep;
+   uint64_t prod_vs_fp;
+   uint32_t W, H;
+   uint64_t fused, materialised, superseded;
+   /* PONS v129 C2h: the producer RT image range draws are scanned against
+    * (watch_seq 0: none): the armed producer's from its arm, kept while its
+    * mode-2 skip is active */
+   uint64_t watch_seq, watch_lo, watch_hi;
+   uint64_t restored;
+   /* PONS v130 C2b: second watched range: the armed / skipped MB#2 RT (0: none) */
+   uint64_t watch_lo2, watch_hi2;
+} s_c2a;
+
+/* ==== PONS v130 C2b: MB#2 -> bloom composite fusion, command side =========
+ * Behind pons_c2b_mode() (TU_FUSE_MB=1|2|9, default 0), which needs C2
+ * (TU_FUSE_BLOOM=1|2|9): the consumer region is C2's fused fadeed33 with the
+ * MB#2 FS (fs.98748a8e) spliced in too (pons_c2b_splice).
+ *  - Secondary, MB draw (FS kind 3, first draw of a render-pass secondary,
+ *    1 x B10G11R11 full-screen WxH, plain rgb write, no alpha to coverage):
+ *    recorded under PONS_C2B_PRED_PROD; the iova of every set its FS reads
+ *    and the base address of every image descriptor in them (its inputs)
+ *    are kept.
+ *  - Primary, its vkCmdExecuteCommands: CP_REG_TEST sets PROD (host-patchable
+ *    value dword); armed (s_c2b) when the pass is 1 x B10G11R11 WxH, the only
+ *    secondary, holding just that draw.  A later MB pass supersedes it (MB#1
+ *    -> MB#2).
+ *  - Window, from the end of the MB pass to the consumer's execute (G1: the
+ *    bloom upsample passes 6b5f @1696 and @3392): barriers, queries, events,
+ *    render passes only (pons_c2b_on_op); every secondary executed in it
+ *    holds only bloom upsample draws (FS kind 1: textures + UBOs in, its RT
+ *    out); no attachment of those passes or of the consumer pass overlaps
+ *    the MB RT or holds an MB input (pons_c2b_check_rp); at most
+ *    PONS_C2B_MAX_RP passes.  So the MB inputs the fused FS reads at the
+ *    consumer are the ones MB#2 read.
+ *  - Secondary, consumer draw (C2's, after C2's claim): the MB RT is exactly
+ *    one sampled image of the bound sets; the MB sets get free bindless slots
+ *    below C2's; + FUSED_MB (bloom + MB fused) [+ PROBE_MB, G2] regions.
+ *  - Primary, consumer execute: FUSED_MB when C2 selects FUSED and the window
+ *    held, else C2's choice (MB#2's RT was written: exact either way).  Mode
+ *    2 also skips the MB draw when C2 skipped the bloom producer in the same
+ *    decision: the MB RT is C2h's second watched range, and any later read of
+ *    either RT restores both draws (pons_c2h_restore). */
+#define PONS_C2B_PRED_PROD  13u
+#define PONS_C2B_PRED_FUSED 14u
+#define PONS_C2B_PRED_PROBE 15u
+#define PONS_C2B_MAX_RP     4u
+
+static struct {
+   std::mutex mtx;
+   bool valid, claimed;
+   uint64_t seq, next_seq;
+   uint64_t rt_va, prod_id, prod_vs_fp;
+   uint64_t set_iova[MAX_SETS];
+   uint32_t prod_mask, W, H;
+   bool prod_indep;
+   uint64_t fused, materialised, superseded, skipped;
+} s_c2b;
+
+/* G2 replays: C2's (TU_FUSE_BLOOM=9) or, for a consumer with MB regions,
+ * C2b's (TU_FUSE_MB=9) */
+static inline bool
+pons_c2_g2_mode(void)
+{
+   return pons_c2_mode() == 9 || pons_c2b_mode() == 9;
+}
+/* ==== end PONS v130 C2b (state) =========================================== */
+
+static bool pons_c2_g2_want(uint32_t *sample, uint32_t key);
+static void pons_c2_g2_poll(struct tu_device *dev);
+void pons_c2_g2_after_rp(struct tu_cmd_buffer *cmd);
+
+/* ==== PONS v129 C2h: mode-2 skip slot (primary) ============================
+ * At a mode-2 FUSED decision the producer's CP_REG_TEST value dword is set to
+ * 0 and the slot keeps that dword, its original value and the producer RT's
+ * image range.  A read of that range later in the same primary (detected by
+ * the hooks in "PONS v129 C2h: readers" below, by pons_c2h_check_rp and by
+ * pons_c2_cons_draw) restores the dword: it is CPU-side memory of this
+ * primary, not submitted before vkEndCommandBuffer, so the producer draw
+ * runs after all (mode-1 semantics: the fused consumer is exact either way
+ * and R71 is written for the later reader). */
+static void
+pons_c2h_unwatch(uint64_t seq)
+{
+   std::lock_guard<std::mutex> g(s_c2a.mtx);
+   if (seq && s_c2a.watch_seq == seq)
+      s_c2a.watch_seq = 0;
+}
+
+static void
+pons_c2h_restore(struct tu_cmd_buffer *cmd, const char *why)
+{
+   if (!cmd->pons_c2.skip_on)
+      return;
+   cmd->pons_c2.skip_on = false;
+   *cmd->pons_c2.skip_val = cmd->pons_c2.skip_orig;   /* the producer draw runs */
+   if (cmd->pons_c2b.skip_on) {   /* PONS v130 C2b: and MB#2's */
+      cmd->pons_c2b.skip_on = false;
+      *cmd->pons_c2b.skip_val = cmd->pons_c2b.skip_orig;
+      fprintf(stderr, "[TU_FUSE_MB] mb#%llu MB#2 RESTORED with bloom#%llu (its draw runs, the "
+              "fused consumer stays)\n", (unsigned long long) cmd->pons_c2b.skip_seq,
+              (unsigned long long) cmd->pons_c2.skip_seq);
+   }
+   uint64_t n;
+   {
+      std::lock_guard<std::mutex> g(s_c2a.mtx);
+      n = ++s_c2a.restored;
+      if (s_c2a.watch_seq == cmd->pons_c2.skip_seq)
+         s_c2a.watch_seq = 0;
+   }
+   if (pons_c2_log_on() || n <= 8 || !(n & 1023))
+      fprintf(stderr, "[TU_FUSE_BLOOM] bloom#%llu producer RESTORED (its draw runs, the fused "
+              "consumer stays: v1 semantics for this command buffer): %s (restored=%llu)\n",
+              (unsigned long long) cmd->pons_c2.skip_seq, why ? why : "?",
+              (unsigned long long) n);
+}
+
+/* vkCmdBeginRendering while the slot is active: any attachment use of the
+ * skipped RT (load, resolve, ...) counts as a read */
+static void
+pons_c2h_check_rp(struct tu_cmd_buffer *cmd, const VkRenderingInfo *ri)
+{
+   bool hit = false;
+   auto chk = [&](VkImageView v) {
+      VK_FROM_HANDLE(tu_image_view, iv, v);
+      if (iv && iv->image && iv->image->iova < cmd->pons_c2.skip_hi &&
+          cmd->pons_c2.skip_lo < iv->image->iova + iv->image->total_size)
+         hit = true;
+      if (iv && iv->image && cmd->pons_c2b.skip_on &&   /* PONS v130 C2b */
+          iv->image->iova < cmd->pons_c2b.skip_hi &&
+          cmd->pons_c2b.skip_lo < iv->image->iova + iv->image->total_size)
+         hit = true;
+   };
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+      chk(ri->pColorAttachments[i].imageView);
+      chk(ri->pColorAttachments[i].resolveImageView);
+   }
+   if (ri->pDepthAttachment) {
+      chk(ri->pDepthAttachment->imageView);
+      chk(ri->pDepthAttachment->resolveImageView);
+   }
+   if (ri->pStencilAttachment) {
+      chk(ri->pStencilAttachment->imageView);
+      chk(ri->pStencilAttachment->resolveImageView);
+   }
+   if (hit)
+      pons_c2h_restore(cmd, "a later render pass uses the skipped producer RT as an attachment");
+}
+/* ==== end PONS v129 C2h (skip slot) ======================================= */
+
+/* ==== PONS v130 C2b: primary (arm, window, decision) ======================= */
+static void
+pons_c2b_decision(struct tu_cmd_buffer *cmd, bool fused, bool skipped, const char *why)
+{
+   uint64_t f, m, sp, sk;
+   {
+      std::lock_guard<std::mutex> g(s_c2b.mtx);
+      if (fused)
+         s_c2b.fused++;
+      else
+         s_c2b.materialised++;
+      if (skipped)
+         s_c2b.skipped++;
+      f = s_c2b.fused;
+      m = s_c2b.materialised;
+      sp = s_c2b.superseded;
+      sk = s_c2b.skipped;
+      if (s_c2b.seq == cmd->pons_c2b.seq)
+         s_c2b.valid = false;
+   }
+   if (pons_c2b_log_on() || f + m <= 4)
+      fprintf(stderr, "[TU_FUSE_MB] mb#%llu %s%s (fused=%llu skipped=%llu materialised=%llu "
+              "superseded=%llu)\n", (unsigned long long) cmd->pons_c2b.seq,
+              fused ? "FUSED " : "MATERIALISED: ", why ? why : "?", (unsigned long long) f,
+              (unsigned long long) sk, (unsigned long long) m, (unsigned long long) sp);
+}
+
+static void
+pons_c2b_materialise(struct tu_cmd_buffer *cmd, const char *why)
+{
+   if (cmd->pons_c2b.armed && !cmd->pons_c2b.decided) {
+      cmd->pons_c2b.decided = true;
+      pons_c2b_decision(cmd, false, false, why);
+   }
+}
+
+/* the second watched range is only needed while an MB skip is active */
+static void
+pons_c2b_unwatch2(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->pons_c2b.skip_on)
+      return;
+   std::lock_guard<std::mutex> g(s_c2a.mtx);
+   s_c2a.watch_lo2 = s_c2a.watch_hi2 = 0;
+}
+
+/* Primary, just before an MB producer secondary is added to draw_cs */
+static void
+pons_c2b_on_exec_prod(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec, uint32_t count)
+{
+   bool arm = false;
+   const char *why = NULL;
+   if (!cmd->pons_c2.force) {
+      if (cmd->pons_c2b.armed && !cmd->pons_c2b.decided && cmd->pons_c2b.ended) {
+         /* MB#1 -> MB#2: the earlier pass is an input of this one */
+         cmd->pons_c2b.decided = true;
+         std::lock_guard<std::mutex> g(s_c2b.mtx);
+         s_c2b.superseded++;
+         if (s_c2b.seq == cmd->pons_c2b.seq)
+            s_c2b.valid = false;
+      }
+      pons_c2b_materialise(cmd, "another MB pass before the consumer");
+      cmd->pons_c2b.armed = false;
+      if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+         why = "nested secondary";
+      else if (cmd->pons_c2.cur_why)
+         why = cmd->pons_c2.cur_why;
+      else if (cmd->pons_c2.cur_w != sec->pons_c2b.prod_w ||
+               cmd->pons_c2.cur_h != sec->pons_c2b.prod_h)
+         why = "MB pass extent != its viewport";
+      else if (count != 1)
+         why = "more than one secondary in the MB pass";
+      else if (sec->state.rp.drawcall_count != 1)
+         why = "MB secondary holds other draws";
+      else if (!sec->pons_c2b.in_ok)
+         why = "MB inputs unknown (a set not CPU-readable, MUTABLE, or more than 16 images)";
+      else if (!cmd->pons_c2.cur_hi)
+         why = "MB RT range unknown";
+      else if (cmd->lpac_active && !cmd->lpac_sealed)
+         why = "v119 LPAC prefix still open";
+      else
+         arm = true;
+   }
+   tu7_set_pred_mask(&cmd->draw_cs, 1u << PONS_C2B_PRED_PROD, 1u << PONS_C2B_PRED_PROD);
+   if (cmd->pons_c2.force)
+      return;
+   uint64_t seq;
+   {
+      std::lock_guard<std::mutex> g(s_c2b.mtx);
+      seq = ++s_c2b.next_seq;
+      if (arm) {
+         s_c2b.valid = true;
+         s_c2b.claimed = false;
+         s_c2b.seq = seq;
+         s_c2b.rt_va = cmd->pons_c2.cur_va;
+         memcpy(s_c2b.set_iova, sec->pons_c2b.prod_set_iova, sizeof(s_c2b.set_iova));
+         s_c2b.prod_mask = sec->pons_c2b.prod_mask;
+         s_c2b.prod_indep = sec->pons_c2b.prod_indep;
+         s_c2b.prod_vs_fp = sec->pons_c2b.prod_vs_fp;
+         s_c2b.prod_id = sec->pons_c2b.prod_id;
+         s_c2b.W = cmd->pons_c2.cur_w;
+         s_c2b.H = cmd->pons_c2.cur_h;
+      } else {
+         s_c2b.valid = false;
+      }
+   }
+   if (arm) {
+      cmd->pons_c2b.armed = true;
+      cmd->pons_c2b.decided = false;
+      cmd->pons_c2b.ended = false;
+      cmd->pons_c2b.nrp = 0;
+      cmd->pons_c2b.why = NULL;
+      cmd->pons_c2b.seq = seq;
+      cmd->pons_c2b.prod_val = cmd->draw_cs.cur - 1;
+      cmd->pons_c2b.W = cmd->pons_c2.cur_w;
+      cmd->pons_c2b.H = cmd->pons_c2.cur_h;
+      cmd->pons_c2b.arm_lo = cmd->pons_c2.cur_lo;
+      cmd->pons_c2b.arm_hi = cmd->pons_c2.cur_hi;
+      cmd->pons_c2b.nin = sec->pons_c2b.snin;
+      memcpy(cmd->pons_c2b.in_va, sec->pons_c2b.sin_va, sizeof(cmd->pons_c2b.in_va));
+   }
+   if (pons_c2b_log_on())
+      fprintf(stderr, "[TU_FUSE_MB] mb#%llu %s%s (rt 0x%llx %ux%u, MB producer #%llu, layout %s, "
+              "sets 0x%x, %u input images)\n", (unsigned long long) seq,
+              arm ? "armed" : "NOT ARMED: ", arm ? "" : (why ? why : "?"),
+              (unsigned long long) cmd->pons_c2.cur_va, cmd->pons_c2.cur_w, cmd->pons_c2.cur_h,
+              (unsigned long long) sec->pons_c2b.prod_id,
+              sec->pons_c2b.prod_indep ? "independent" : "merged", sec->pons_c2b.prod_mask,
+              sec->pons_c2b.snin);
+}
+
+/* Primary, a render pass begins inside the MB window (the bloom upsample
+ * passes, then the consumer pass): no attachment overlaps the MB RT or holds
+ * an MB input */
+static void
+pons_c2b_check_rp(struct tu_cmd_buffer *cmd, const VkRenderingInfo *ri)
+{
+   if (cmd->pons_c2b.why)
+      return;
+   if (++cmd->pons_c2b.nrp > PONS_C2B_MAX_RP) {
+      cmd->pons_c2b.why = "more than 4 render passes between MB#2 and the consumer";
+      return;
+   }
+   auto chk = [&](VkImageView v) {
+      VK_FROM_HANDLE(tu_image_view, iv, v);
+      if (!iv || !iv->image || cmd->pons_c2b.why)
+         return;
+      const uint64_t lo = iv->image->iova, hi = lo + iv->image->total_size;
+      if (lo < cmd->pons_c2b.arm_hi && cmd->pons_c2b.arm_lo < hi)
+         cmd->pons_c2b.why = "a render pass after MB#2 uses the MB RT as an attachment";
+      for (uint32_t i = 0; i < cmd->pons_c2b.nin && !cmd->pons_c2b.why; i++) {
+         if (cmd->pons_c2b.in_va[i] >= lo && cmd->pons_c2b.in_va[i] < hi)
+            cmd->pons_c2b.why = "a render pass after MB#2 writes one of its input images";
+      }
+   };
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+      chk(ri->pColorAttachments[i].imageView);
+      chk(ri->pColorAttachments[i].resolveImageView);
+   }
+   if (ri->pDepthAttachment) {
+      chk(ri->pDepthAttachment->imageView);
+      chk(ri->pDepthAttachment->resolveImageView);
+   }
+   if (ri->pStencilAttachment) {
+      chk(ri->pStencilAttachment->imageView);
+      chk(ri->pStencilAttachment->resolveImageView);
+   }
+}
+
+/* pons_lpac_trace hook inside the MB window: barriers, queries, events and
+ * render passes only (no transfer, dispatch, buffer write, query copy) */
+void
+pons_c2b_on_op(struct tu_cmd_buffer *cmd, const char *t)
+{
+   if (!t || cmd->pons_c2b.why || cmd->pons_c2.force)
+      return;
+   if (t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' || !strcmp(t, "TS") || !strcmp(t, "RP") ||
+       !strcmp(t, "tu_CmdExecuteCommands") || !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+       !strcmp(t, "tu_CmdBeginQueryIndexedEXT") || !strcmp(t, "tu_CmdResetQueryPool") ||
+       !strcmp(t, "tu_CmdSetEvent2") || !strcmp(t, "tu_CmdResetEvent2") ||
+       !strcmp(t, "tu_CmdWaitEvents2"))
+      return;
+   static __thread char s_m[160];
+   snprintf(s_m, sizeof(s_m), "a command other than barriers / queries / bloom passes "
+            "between MB#2 and the consumer (%s)", t);
+   cmd->pons_c2b.why = s_m;
+}
+
+/* Primary, vkCmdExecuteCommands inside the MB window: every secondary holds
+ * only bloom upsample draws (the consumer is decided by pons_c2_on_exec) */
+static void
+pons_c2b_on_window_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec)
+{
+   if (cmd->pons_c2b.why || cmd->pons_c2.force || sec->pons_c2.has_cons ||
+       sec->pons_c2b.has_prod)
+      return;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      cmd->pons_c2b.why = "nested secondary in the MB window";
+   else if (!(sec->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT))
+      cmd->pons_c2b.why = "a non-render-pass secondary between MB#2 and the consumer";
+   else if (sec->pons_c2b.oth_draws)
+      cmd->pons_c2b.why = "a secondary between MB#2 and the consumer holds draws other than "
+                          "the bloom upsample (or a consumer kept plain)";
+}
+
+/* any secondary draw: is its FS the bloom upsample (captured, kind 1)? */
+static void
+pons_c2b_note_draw(struct tu_cmd_buffer *cmd)
+{
+   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   uint64_t id;
+   uint32_t sm;
+   bool ind;
+   if (!fs || pons_c2_fs_info(fs, &id, &sm, &ind) != 1)
+      cmd->pons_c2b.oth_draws++;
+}
+
+/* Primary, consumer execute (pons_c2_on_exec, after C2's choice sel, why =
+ * C2's reason): MB#2's fate; returns the region to run */
+static unsigned
+pons_c2b_decide(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec, unsigned sel,
+                const char *c2why)
+{
+   if (!cmd->pons_c2b.armed || cmd->pons_c2b.decided)
+      return sel;
+   cmd->pons_c2b.decided = true;
+   static __thread char s_m[256];
+   const char *why = NULL;
+   if (!sec->pons_c2b.cons_mb)
+      why = "the consumer secondary has no MB regions (see its draw log)";
+   else if (sec->pons_c2b.claim_seq != cmd->pons_c2b.seq)
+      why = "consumer secondary was recorded against another MB producer";
+   else if (!cmd->pons_c2b.ended)
+      why = "MB pass not ended before the consumer";
+   else if (cmd->pons_c2b.why)
+      why = cmd->pons_c2b.why;
+   else if (cmd->pons_c2b.W != cmd->pons_c2.W || cmd->pons_c2b.H != cmd->pons_c2.H)
+      why = "consumer extent != MB extent";
+   else if (sel != PONS_C2_PRED_FUSED) {
+      snprintf(s_m, sizeof(s_m), "C2 not fused for this consumer: %s", c2why ? c2why : "?");
+      why = s_m;
+   }
+   if (why) {
+      pons_c2b_unwatch2(cmd);
+      pons_c2b_decision(cmd, false, false, why);
+      return sel;
+   }
+   bool skipped = false;
+   why = "v1 (safe, MB#2 kept)";
+   if (pons_c2b_mode() == 2) {
+      if (!(pons_c2_mode() == 2 && cmd->pons_c2.skip_on &&
+            cmd->pons_c2.skip_seq == cmd->pons_c2.seq))
+         why = "v1 (MB#2 kept: the bloom producer was not skipped by this consumer)";
+      else if (cmd->pons_c2b.skip_on)
+         why = "v1 (MB#2 kept: an earlier skipped MB RT is still watched)";
+      else {
+         cmd->pons_c2b.skip_val = cmd->pons_c2b.prod_val;
+         cmd->pons_c2b.skip_orig = *cmd->pons_c2b.prod_val;
+         cmd->pons_c2b.skip_seq = cmd->pons_c2b.seq;
+         cmd->pons_c2b.skip_lo = cmd->pons_c2b.arm_lo;
+         cmd->pons_c2b.skip_hi = cmd->pons_c2b.arm_hi;
+         cmd->pons_c2b.skip_on = true;
+         {
+            std::lock_guard<std::mutex> g(s_c2a.mtx);
+            s_c2a.watch_lo2 = cmd->pons_c2b.arm_lo;
+            s_c2a.watch_hi2 = cmd->pons_c2b.arm_hi;
+         }
+         *cmd->pons_c2b.prod_val = 0;   /* skip the MB draw */
+         skipped = true;
+         why = "v2 (aggressive, MB#2 draw skipped)";
+      }
+   }
+   if (!skipped)
+      pons_c2b_unwatch2(cmd);
+   pons_c2b_decision(cmd, true, skipped, why);
+   return PONS_C2B_PRED_FUSED;
+}
+/* ==== end PONS v130 C2b (primary) ========================================== */
+
+static void
+pons_c2_decision(struct tu_cmd_buffer *cmd, bool fused, const char *why)
+{
+   uint64_t f, m, sp;
+   {
+      std::lock_guard<std::mutex> g(s_c2a.mtx);
+      if (fused)
+         s_c2a.fused++;
+      else
+         s_c2a.materialised++;
+      f = s_c2a.fused;
+      m = s_c2a.materialised;
+      sp = s_c2a.superseded;
+      if (s_c2a.seq == cmd->pons_c2.seq)
+         s_c2a.valid = false;
+      /* PONS v129 C2h: the RT stays watched only while its skip is active */
+      if (s_c2a.watch_seq == cmd->pons_c2.seq &&
+          !(cmd->pons_c2.skip_on && cmd->pons_c2.skip_seq == cmd->pons_c2.seq))
+         s_c2a.watch_seq = 0;
+   }
+   if (pons_c2_log_on())
+      fprintf(stderr, "[TU_FUSE_BLOOM] bloom#%llu %s%s (fused=%llu materialised=%llu "
+              "superseded=%llu)\n", (unsigned long long) cmd->pons_c2.seq,
+              fused ? "FUSED " : "MATERIALISED: ", why ? why : "?",
+              (unsigned long long) f, (unsigned long long) m, (unsigned long long) sp);
+}
+
+static void
+pons_c2_materialise(struct tu_cmd_buffer *cmd, const char *why)
+{
+   if (cmd->pons_c2.armed && !cmd->pons_c2.decided) {
+      cmd->pons_c2.decided = true;
+      pons_c2_decision(cmd, false, cmd->pons_c2.why ? cmd->pons_c2.why : why);
+   }
+}
+
+/* Primary, render pass instance begins: note its shape (for a producer
+ * secondary executed in it) and check it as the consumer pass. */
+static void
+pons_c2_on_begin_rendering(struct tu_cmd_buffer *cmd, const VkRenderingInfo *ri)
+{
+   if (cmd->pons_c2.force)
+      return;
+   if (cmd->pons_c2.skip_on)   /* PONS v129 C2h */
+      pons_c2h_check_rp(cmd, ri);
+   const char *why = NULL;
+   uint32_t w = 0, h = 0;
+   uint64_t va = 0, lo = 0, hi = 0;   /* PONS v129 C2h: + RT image range */
+   if (!(ri->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
+       (ri->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+      why = "render pass flags";
+   else if (ri->colorAttachmentCount != 1 || ri->layerCount != 1 || ri->viewMask)
+      why = "render pass attachment count / layers";
+   else if ((ri->pDepthAttachment && ri->pDepthAttachment->imageView) ||
+            (ri->pStencilAttachment && ri->pStencilAttachment->imageView))
+      why = "render pass has depth/stencil";
+   else {
+      const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[0];
+      VK_FROM_HANDLE(tu_image_view, iv, a->imageView);
+      if (!iv || iv->vk.format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+          iv->image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+          a->resolveMode != VK_RESOLVE_MODE_NONE) {
+         why = "colour attachment is not B10G11R11 1x";
+      } else {
+         w = iv->vk.extent.width;
+         h = iv->vk.extent.height;
+         va = iv->view.base_addr;
+         lo = iv->image->iova;   /* PONS v129 C2h */
+         hi = lo + iv->image->total_size;
+         if (ri->renderArea.offset.x || ri->renderArea.offset.y ||
+             ri->renderArea.extent.width != w || ri->renderArea.extent.height != h)
+            why = "render area is not the whole attachment";
+      }
+   }
+   cmd->pons_c2.cur_why = why;
+   cmd->pons_c2.cur_w = w;
+   cmd->pons_c2.cur_h = h;
+   cmd->pons_c2.cur_va = va;
+   cmd->pons_c2.cur_lo = lo;   /* PONS v129 C2h */
+   cmd->pons_c2.cur_hi = hi;
+   if (cmd->pons_c2b.armed && !cmd->pons_c2b.decided && cmd->pons_c2b.ended)
+      pons_c2b_check_rp(cmd, ri);   /* PONS v130 C2b */
+
+   if (!cmd->pons_c2.armed || cmd->pons_c2.decided || !cmd->pons_c2.prod_ended)
+      return;
+   if (cmd->pons_c2.rp_seen) {
+      pons_c2_materialise(cmd, "consumer not executed in the first render pass after the producer");
+      return;
+   }
+   cmd->pons_c2.rp_seen = true;
+   /* between the passes: barriers, query / event bookkeeping only (nothing
+    * that can read the producer RT or write what the fused FS reads) */
+   bool btw_ok = cmd->pons_c2.nbtw <= 8;
+   for (uint32_t i = 0; btw_ok && i < cmd->pons_c2.nbtw; i++) {
+      const char *t = cmd->pons_c2.btw[i];
+      if (!(t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' || !strcmp(t, "TS") ||
+            !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+            !strcmp(t, "tu_CmdBeginQueryIndexedEXT") || !strcmp(t, "tu_CmdResetQueryPool") ||
+            !strcmp(t, "tu_CmdCopyQueryPoolResults") || !strcmp(t, "tu_CmdSetEvent2") ||
+            !strcmp(t, "tu_CmdResetEvent2") || !strcmp(t, "tu_CmdWaitEvents2")))
+         btw_ok = false;
+   }
+   const char *cwhy = NULL;
+   if (!btw_ok) {
+      cwhy = "commands other than barriers / queries between producer and consumer passes";
+      if (pons_c2_log_on()) {
+         fprintf(stderr, "[TU_FUSE_BLOOM] between: n=%u ops:", cmd->pons_c2.nbtw);
+         for (uint32_t i = 0; i < cmd->pons_c2.nbtw && i < 8; i++)
+            fprintf(stderr, " %s", cmd->pons_c2.btw[i]);
+         fprintf(stderr, "\n");
+      }
+   } else if (why) {
+      cwhy = why;
+   } else if (w != cmd->pons_c2.W || h != cmd->pons_c2.H) {
+      cwhy = "consumer pass extent != producer extent";
+   }
+   cmd->pons_c2.why = cwhy;
+   cmd->pons_c2.rp_ok = cwhy == NULL;
+}
+
+/* Primary, render pass instance ended (after it was emitted) */
+static void
+pons_c2_on_end_rendering(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->pons_c2.armed && !cmd->pons_c2.decided && !cmd->pons_c2.prod_ended &&
+       !cmd->pons_c2.force) {
+      cmd->pons_c2.prod_ended = true;
+      cmd->pons_c2.nbtw = 0;
+   }
+   if (cmd->pons_c2b.armed && !cmd->pons_c2b.decided && !cmd->pons_c2b.ended &&
+       !cmd->pons_c2.force)   /* PONS v130 C2b */
+      cmd->pons_c2b.ended = true;
+}
+
+/* Primary, just before a render-pass secondary with C2 regions is added to
+ * draw_cs: arm a producer, or select the consumer region. */
+static void
+pons_c2_on_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec, uint32_t count)
+{
+   if (sec->pons_c2b.has_prod)   /* PONS v130 C2b */
+      pons_c2b_on_exec_prod(cmd, sec, count);
+   if (sec->pons_c2.has_prod) {
+      bool arm = false;
+      const char *why = NULL;
+      if (!cmd->pons_c2.force) {
+         if (pons_c2_g2_mode())   /* PONS v130 C2b: or TU_FUSE_MB=9 */
+            pons_c2_g2_poll(cmd->device);
+         if (cmd->pons_c2.armed && !cmd->pons_c2.decided && cmd->pons_c2.rp_seen) {
+            /* the pass after the previous producer is a producer pass (the
+             * bloom chain runs this FS at every level): it just ran; counted,
+             * not logged */
+            cmd->pons_c2.decided = true;
+            std::lock_guard<std::mutex> g(s_c2a.mtx);
+            s_c2a.superseded++;
+            if (s_c2a.seq == cmd->pons_c2.seq)
+               s_c2a.valid = false;
+            if (s_c2a.watch_seq == cmd->pons_c2.seq)   /* PONS v129 C2h */
+               s_c2a.watch_seq = 0;
+         }
+         pons_c2_materialise(cmd, "another producer pass before the consumer");
+         cmd->pons_c2.armed = false;
+         if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+            why = "nested secondary";
+         else if (cmd->pons_c2.cur_why)
+            why = cmd->pons_c2.cur_why;
+         else if (cmd->pons_c2.cur_w != sec->pons_c2.prod_w ||
+                  cmd->pons_c2.cur_h != sec->pons_c2.prod_h)
+            why = "producer pass extent != its viewport";
+         else if (count != 1)
+            why = "more than one secondary in the producer pass";
+         else if (sec->state.rp.drawcall_count != 1)
+            why = "producer secondary holds other draws";
+         else if (cmd->lpac_active && !cmd->lpac_sealed)
+            why = "v119 LPAC prefix still open";
+         else
+            arm = true;
+      }
+      tu7_set_pred_mask(&cmd->draw_cs, 1u << PONS_C2_PRED_PROD, 1u << PONS_C2_PRED_PROD);
+      if (!cmd->pons_c2.force) {
+         uint64_t seq;
+         {
+            std::lock_guard<std::mutex> g(s_c2a.mtx);
+            seq = ++s_c2a.next_seq;
+            if (arm) {
+               s_c2a.valid = true;
+               s_c2a.claimed = false;
+               s_c2a.seq = seq;
+               s_c2a.rt_va = cmd->pons_c2.cur_va;
+               memcpy(s_c2a.set_iova, sec->pons_c2.prod_set_iova, sizeof(s_c2a.set_iova));
+               s_c2a.prod_mask = sec->pons_c2.prod_mask;
+               s_c2a.prod_indep = sec->pons_c2.prod_indep;
+               s_c2a.prod_vs_fp = sec->pons_c2.prod_vs_fp;
+               s_c2a.prod_id = sec->pons_c2.prod_id;
+               s_c2a.W = cmd->pons_c2.cur_w;
+               s_c2a.H = cmd->pons_c2.cur_h;
+               /* PONS v129 C2h: draws recorded from now on are scanned
+                * against this RT (a consumer that loses the claim, ...),
+                * unless the watch belongs to this primary's active skip */
+               if (!cmd->pons_c2.skip_on) {
+                  s_c2a.watch_seq = seq;
+                  s_c2a.watch_lo = cmd->pons_c2.cur_lo;
+                  s_c2a.watch_hi = cmd->pons_c2.cur_hi;
+                  /* PONS v130 C2b: + the armed MB#2 RT (mode 2) */
+                  const bool mbw = pons_c2b_mode() == 2 && cmd->pons_c2b.armed &&
+                                   !cmd->pons_c2b.decided;
+                  s_c2a.watch_lo2 = mbw ? cmd->pons_c2b.arm_lo : 0;
+                  s_c2a.watch_hi2 = mbw ? cmd->pons_c2b.arm_hi : 0;
+               }
+            } else {
+               s_c2a.valid = false;
+            }
+         }
+         if (arm) {
+            cmd->pons_c2.armed = true;
+            cmd->pons_c2.decided = false;
+            cmd->pons_c2.prod_ended = false;
+            cmd->pons_c2.rp_seen = false;
+            cmd->pons_c2.rp_ok = false;
+            cmd->pons_c2.why = NULL;
+            cmd->pons_c2.nbtw = 0;
+            cmd->pons_c2.seq = seq;
+            cmd->pons_c2.prod_val = cmd->draw_cs.cur - 1;
+            cmd->pons_c2.W = cmd->pons_c2.cur_w;
+            cmd->pons_c2.H = cmd->pons_c2.cur_h;
+            cmd->pons_c2.arm_lo = cmd->pons_c2.cur_lo;   /* PONS v129 C2h */
+            cmd->pons_c2.arm_hi = cmd->pons_c2.cur_hi;
+            if (pons_c2_log_on()) {
+               char sets[8 * 28] = "";
+               size_t sl = 0;
+               for (unsigned s = 0; s < MAX_SETS && sl < sizeof(sets); s++) {
+                  if (sec->pons_c2.prod_mask & (1u << s))
+                     sl += (size_t) snprintf(sets + sl, sizeof(sets) - sl, " %u:0x%llx", s,
+                                             (unsigned long long) sec->pons_c2.prod_set_iova[s]);
+               }
+               fprintf(stderr, "[TU_FUSE_BLOOM] bloom#%llu armed (rt 0x%llx %ux%u, producer "
+                       "#%llu, layout %s, sets 0x%x:%s)\n", (unsigned long long) seq,
+                       (unsigned long long) cmd->pons_c2.cur_va, cmd->pons_c2.W,
+                       cmd->pons_c2.H, (unsigned long long) sec->pons_c2.prod_id,
+                       sec->pons_c2.prod_indep ? "independent" : "merged",
+                       sec->pons_c2.prod_mask, sets);
+            }
+         } else if (pons_c2_log_on()) {
+            fprintf(stderr, "[TU_FUSE_BLOOM] bloom#%llu NOT ARMED: %s\n",
+                    (unsigned long long) seq, why ? why : "?");
+         }
+      }
+   }
+   if (sec->pons_c2.has_cons) {
+      unsigned sel = PONS_C2_PRED_ORIG;
+      if (cmd->pons_c2.force) {
+         sel = cmd->pons_c2.force == 2 ? PONS_C2_PRED_FUSED :
+               cmd->pons_c2.force == 3 ? PONS_C2_PRED_PROBE :
+               cmd->pons_c2.force == 4 ? PONS_C2B_PRED_FUSED :   /* PONS v130 C2b */
+               cmd->pons_c2.force == 5 ? PONS_C2B_PRED_PROBE : PONS_C2_PRED_ORIG;
+      } else if (cmd->pons_c2.armed && !cmd->pons_c2.decided) {
+         const char *why = NULL;
+         bool fused = false;
+         const uint32_t nreg = (sec->pons_c2.has_probe ? 3 : 2) +
+                               (sec->pons_c2b.cons_mb ? (sec->pons_c2b.mb_probe ? 2 : 1) : 0);
+         cmd->pons_c2.decided = true;
+         if (!cmd->pons_c2.rp_seen)
+            why = "consumer secondary not in the pass after the producer";
+         else if (!cmd->pons_c2.rp_ok)
+            why = cmd->pons_c2.why ? cmd->pons_c2.why : "render pass check failed";
+         else if (sec->pons_c2.claim_seq != cmd->pons_c2.seq)
+            why = "consumer secondary was recorded against another producer";
+         else if (count != 1)
+            why = "more than one secondary in the consumer pass";
+         else if (sec->state.rp.drawcall_count != nreg)
+            why = "consumer secondary holds other draws";
+         else if (pons_c2_g2_mode()) {   /* PONS v130 C2b: or TU_FUSE_MB=9 */
+            why = "G2 mode: original path";
+            uint32_t sample;
+            /* PONS v127c: consumer layout (bit 31), producer layout (30),
+             * producer sets (19..26), set (16..18) / desc of the RT read */
+            const uint32_t key = (uint32_t) sec->pons_c2.lay_indep << 31 |
+                                 (uint32_t) sec->pons_c2.claim_prod_indep << 30 |
+                                 (uint32_t) sec->pons_c2.claim_prod_mask << 19 |
+                                 (uint32_t) (sec->pons_c2.tex_set & 7u) << 16 |
+                                 sec->pons_c2.tex_desc |
+                                 /* PONS v130 C2b: bit 27, an MB sample */
+                                 (uint32_t) (pons_c2b_mode() == 9 && sec->pons_c2b.cons_mb) << 27;
+            if (pons_c2_g2_want(&sample, key)) {
+               cmd->pons_c2.g2_sec = sec;
+               cmd->pons_c2.g2_sample = sample;
+               why = "G2 mode: original path + orig/fused/probe scratch renders";
+            }
+         } else {
+            fused = true;
+         }
+         if (fused) {
+            sel = PONS_C2_PRED_FUSED;
+            why = "v1 (safe, producer kept)";
+            if (pons_c2_mode() == 2 && cmd->pons_c2.skip_on) {
+               /* PONS v129 C2h: one skip slot per primary */
+               why = "v1 (producer kept: an earlier skipped producer RT is still watched "
+                     "in this command buffer)";
+            } else if (pons_c2_mode() == 2 && !cmd->pons_c2.arm_hi) {
+               why = "v1 (producer kept: its RT range is unknown, it cannot be watched)";
+            } else if (pons_c2_mode() == 2) {
+               /* PONS v129 C2h: skip the producer draw and keep the slot; a
+                * later read of its RT in this primary restores the value */
+               cmd->pons_c2.skip_val = cmd->pons_c2.prod_val;
+               cmd->pons_c2.skip_orig = *cmd->pons_c2.prod_val;
+               cmd->pons_c2.skip_seq = cmd->pons_c2.seq;
+               cmd->pons_c2.skip_lo = cmd->pons_c2.arm_lo;
+               cmd->pons_c2.skip_hi = cmd->pons_c2.arm_hi;
+               cmd->pons_c2.skip_w = cmd->pons_c2.W;   /* PONS v129b: for the log */
+               cmd->pons_c2.skip_h = cmd->pons_c2.H;
+               cmd->pons_c2.skip_on = true;
+               {
+                  /* secondaries recorded from now on are scanned against it */
+                  std::lock_guard<std::mutex> g(s_c2a.mtx);
+                  s_c2a.watch_seq = cmd->pons_c2.seq;
+                  s_c2a.watch_lo = cmd->pons_c2.arm_lo;
+                  s_c2a.watch_hi = cmd->pons_c2.arm_hi;
+               }
+               *cmd->pons_c2.prod_val = 0;   /* skip the producer draw */
+               why = "v2 (aggressive, producer draw skipped)";
+            }
+         }
+         sel = pons_c2b_decide(cmd, sec, sel, why);   /* PONS v130 C2b */
+         pons_c2_decision(cmd, fused, why);
+      }
+      if (!cmd->pons_c2.force && cmd->pons_c2b.armed && !cmd->pons_c2b.decided)
+         pons_c2b_decide(cmd, sec, sel, "no armed bloom producer for this consumer");
+      tu7_set_pred_mask(&cmd->draw_cs,
+                        (1u << PONS_C2_PRED_ORIG) | (1u << PONS_C2_PRED_FUSED) |
+                           (1u << PONS_C2_PRED_PROBE) | (1u << PONS_C2B_PRED_FUSED) |
+                           (1u << PONS_C2B_PRED_PROBE),
+                        1u << sel);
+   }
+}
+
+static void
+pons_c2_on_end_cmdbuf(struct tu_cmd_buffer *cmd)
+{
+   pons_c2_materialise(cmd, "no consumer pass before vkEndCommandBuffer");
+   cmd->pons_c2.armed = false;
+   pons_c2b_materialise(cmd, "no consumer pass before vkEndCommandBuffer");   /* v130 C2b */
+   cmd->pons_c2b.armed = false;
+   if (cmd->pons_c2.skip_on) {   /* PONS v129 C2h: no other read of the skipped RT */
+      cmd->pons_c2.skip_on = false;
+      cmd->pons_c2b.skip_on = false;   /* PONS v130 C2b: MB#2 stays skipped too */
+      pons_c2h_unwatch(cmd->pons_c2.skip_seq);
+      if (pons_c2_log_on())
+         fprintf(stderr, "[TU_FUSE_BLOOM] bloom#%llu producer stays skipped: no other read "
+                 "of its RT up to vkEndCommandBuffer\n",
+                 (unsigned long long) cmd->pons_c2.skip_seq);
+   }
+}
+/* ==== end PONS v127 C2 (common) =========================================== */
+
+/* ==== PONS v128 C4: 1:1 copy elision (TU_FUSE_COPY), command side =========
+ * Everything is behind pons_c4_mode() (TU_FUSE_COPY=1|2|9, default 0).
+ * fs.7757ee30 copies R0 (the 3392x2400 B10G11R11 output of fs.e5f27646) into
+ * R11, same format and size: one linear txl of R0 at the clamped pixel-centre
+ * UV -> f16 -> RB.  R11 is read only by the SMAA edge (2c1724d6) and SMAA
+ * neighbourhood (b96dbac3) passes, after the copy, in the same frame (G1, 7
+ * frames); R0 is not written again before the tonemap.  So the readers can
+ * sample R0 instead and the copy draw can be skipped.  No shader changes.
+ *  - Secondary, copy draw (FS tagged pons_c4_kind at pipeline creation, first
+ *    draw of a render-pass secondary, 1 x B10G11R11 WxH, full-screen, no
+ *    blend, rgb written): the only image descriptor bound is the source,
+ *    11_11_10_FLOAT 2D WxH, rgb swizzle identity.  Recorded under predicate
+ *    PONS_C4_PRED_COPY (+ G2: PROBE, the same draw with a nearest sampler).
+ *  - Primary vkCmdExecuteCommands of it: CP_REG_TEST(PRED_UPDATE) sets COPY;
+ *    the value dword stays host-patchable until submit (default: run).  The
+ *    copy is armed: dst = its RT image, src = the source view + descriptor.
+ *  - Secondary, reader (first draw of a render-pass secondary that samples
+ *    the armed dst view as exactly one SAMPLED_IMAGE, nothing else of the dst
+ *    image bound): ORIG region, and FUSED region with the set holding it
+ *    rebound to a private copy of that set whose dst descriptor is replaced
+ *    by the source descriptor (identical but for base/UBWC addresses: checked).
+ *  - While armed, the primary checks every render pass (attachments), draw
+ *    (bound image descriptors), dispatch and transfer against the dst image
+ *    (reads) and the source view (writes).  Readers run FUSED while the
+ *    source is clean.  At vkEndCommandBuffer (or the next copy / a rewrite of
+ *    the dst), mode 2 patches the copy value to 0 (copy draw skipped) iff >= 1
+ *    reader ran FUSED, nothing else read the dst and no unknown command ran;
+ *    otherwise the copy runs (KEPT): the exact original stream for the dst.
+ */
+#define PONS_C4_PRED_PROBE 18u
+#define PONS_C4_PRED_FUSED 19u
+#define PONS_C4_PRED_ORIG  20u
+#define PONS_C4_PRED_COPY  21u
+
+static struct {
+   std::mutex mtx;
+   bool valid;
+   uint64_t seq, next_seq;
+   uint64_t dst_va, dst_lo, dst_hi;   /* copy RT view base, RT image range */
+   uint64_t src_va;                   /* source view base */
+   uint32_t src_desc[FDL6_TEX_CONST_DWORDS];
+   uint32_t W, H;
+   uint64_t skipped, kept;
+} s_c4a;
+
+static bool pons_c4_g2_want(uint32_t *sample, unsigned *kind, bool probe_ok);
+static void pons_c4_g2_poll(struct tu_device *dev);
+static void pons_c4_g2_drop(uint32_t sample, const char *why);
+void pons_c4_g2_after_rp(struct tu_cmd_buffer *cmd);
+
+static inline bool
+pons_c4_overlap(uint64_t lo, uint64_t hi, uint64_t a_lo, uint64_t a_hi)
+{
+   return lo < a_hi && a_lo < hi;
+}
+
+static inline void
+pons_c4_img_range(const struct tu_image *img, uint64_t *lo, uint64_t *hi)
+{
+   *lo = img->iova;
+   *hi = img->iova + img->total_size;
+}
+
+/* Image-type descriptors (sampled, combined, storage, input attachment) of
+ * the sets bound at bind point bp whose base address is in [lo, hi).  A set
+ * that cannot be read on the CPU, or too many descriptors, count as a hit.
+ * *src_st (optional) is set when a storage image's base is src_va.
+ * PONS v129b: graphics slots that a C1/C2 fusion region binds by raw iova
+ * (cmd->pons_c2.fuse_raw, set only inside pons_fuse_emit_fused_region_n) are
+ * not scanned.  They hold the fused producer's sets, which cannot be read
+ * here (ds->sets[] is not theirs): v129 counted them as a read, so every
+ * C1-fused tonemap (CAS set at bindless set S) restored the C2 producer.
+ * The producer's own draw / dispatch read those sets and was scanned; a
+ * fused region runs only when its producer and consumer passes are adjacent
+ * (only barriers / queries between), so no watched point lies between them.
+ * *hit (optional): the first hit, for the logs. */
+template <chip CHIP>
+static unsigned
+pons_fuse_sets_touch(struct tu_cmd_buffer *cmd, VkPipelineBindPoint bp, uint64_t lo,
+                     uint64_t hi, uint64_t src_va, bool *src_st, struct pons_touch_hit *hit)
+{
+   struct tu_descriptor_state *ds = &cmd->descriptors[bp];
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   const uint32_t raw = bp == VK_PIPELINE_BIND_POINT_GRAPHICS ? cmd->pons_c2.fuse_raw : 0;
+   const uint32_t dbuf =   /* PONS v129c */
+      cmd->pons_c2.dbuf_mask[bp == VK_PIPELINE_BIND_POINT_GRAPHICS ? 0 : 1];
+   unsigned hits = 0, scanned = 0;
+   auto note = [&](uint8_t kind, unsigned s, uint32_t b, uint32_t e, uint64_t va,
+                   const char *type, uint32_t *d) {
+      if (!hit || hit->kind)
+         return;
+      hit->kind = kind;
+      hit->set = (uint8_t) s;
+      hit->binding = (uint16_t) b;
+      hit->elem = e;
+      hit->va = va;
+      hit->type = type;
+      hit->hw = hit->w = hit->h = 0;
+      if (d) {
+         hit->hw = (uint32_t) tu_desc_get_format<CHIP>(d);
+         tu_desc_get_dim<CHIP>(d, &hit->w, &hit->h);
+      }
+   };
+   for (unsigned s = 0; s < ds->max_sets_bound && s < MAX_SETS; s++) {
+      if (raw & (1u << s))
+         continue;   /* PONS v129b: a fusion region's raw-bound producer set */
+      const struct tu_descriptor_set *set = ds->sets[s];
+      /* PONS v129c: unreadable = bound through a descriptor buffer in this
+       * recording, or a set without CPU view.  sets[s] == NULL otherwise
+       * means not bound in this recording: tu_reset_cmd_buffer keeps
+       * set_iova[] (stale iova of an earlier recording; v129b counted it as
+       * a read, e.g. below a fusion region's raised max_sets_bound). */
+      if ((dbuf & (1u << s)) || (set && (!set->layout || !set->mapped_ptr))) {
+         if (ds->set_iova[s] & ~0x3full) {
+            hits++;   /* bound but not readable here (descriptor buffer?) */
+            note(2, s, 0, 0, ds->set_iova[s] & ~0x3full, "set", NULL);
+         }
+         continue;
+      }
+      if (!set)
+         continue;
+      const struct tu_descriptor_set_layout *L = set->layout;
+      for (uint32_t b = 0; b < L->binding_count; b++) {
+         const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+         if (B->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+            hits++;   /* could hold anything */
+            note(3, s, b, 0, 0, "MUT", NULL);
+            continue;
+         }
+         if (B->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+             B->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             B->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+             B->type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+            continue;
+         for (uint32_t e = 0; e < B->array_size; e++) {
+            const uint32_t off = B->offset + e * B->size;
+            if (off % desc_bytes || off + desc_bytes > set->size)
+               break;
+            if (++scanned > 4096) {
+               note(4, s, b, e, 0, "-", NULL);
+               return hits + 1;
+            }
+            uint32_t *d = set->mapped_ptr + off / 4;
+            const uint64_t va = tu_desc_get_addr<CHIP>(d);
+            if (va >= lo && va < hi) {
+               hits++;
+               note(1, s, b, e, va, pons_rt_dtype(B->type), d);
+            }
+            if (src_st && B->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && va == src_va)
+               *src_st = true;
+         }
+      }
+   }
+   return hits;
+}
+
+/* PONS v129c: "<what> (reader: ...)" into b */
+static void
+pons_touch_hit_str(char *b, size_t bn, const char *what, const void *sec,
+                   const struct pons_touch_hit *h)
+{
+   size_t n = (size_t) snprintf(b, bn, "%s", what);
+   if (!h || !h->kind || n >= bn)
+      return;
+   char who[48] = "";
+   if (sec)
+      snprintf(who, sizeof(who), "secondary %p ", sec);
+   n += (size_t) snprintf(b + n, bn - n, " (reader: %sdraw #%u %s (blake3 %s)%s: ", who,
+                          h->draw, h->fs, h->blake3, h->region ? " in a fusion region" : "");
+   if (n >= bn)
+      return;
+   if (h->kind == 1)
+      n += (size_t) snprintf(b + n, bn - n, "s%u.b%u[%u] %s va 0x%llx (hw fmt %u, %ux%u)",
+                             h->set, h->binding, h->elem, h->type ? h->type : "?",
+                             (unsigned long long) h->va, h->hw, h->w, h->h);
+   else if (h->kind == 2)
+      n += (size_t) snprintf(b + n, bn - n, "set %u bound by iova 0x%llx is not "
+                             "CPU-readable (counted as a read)", h->set,
+                             (unsigned long long) h->va);
+   else if (h->kind == 3)
+      n += (size_t) snprintf(b + n, bn - n, "s%u.b%u is MUTABLE (counted as a read)",
+                             h->set, h->binding);
+   else
+      n += (size_t) snprintf(b + n, bn - n, "more than 4096 image descriptors bound");
+   if (n < bn)
+      snprintf(b + n, bn - n, ")");
+}
+
+static void pons_c2h_hit_ctx(const struct tu_cmd_buffer *cmd, mesa_shader_stage st,
+                             struct pons_touch_hit *h);
+
+/* the v128 interface (C4) */
+template <chip CHIP>
+static unsigned
+pons_c4_sets_touch(struct tu_cmd_buffer *cmd, VkPipelineBindPoint bp, uint64_t lo,
+                   uint64_t hi, uint64_t src_va, bool *src_st)
+{
+   return pons_fuse_sets_touch<CHIP>(cmd, bp, lo, hi, src_va, src_st, NULL);
+}
+
+/* Primary: the copy's fate is sealed (end of the command buffer, the next
+ * copy, or another write of its RT). */
+static void
+pons_c4_finalize(struct tu_cmd_buffer *cmd, const char *at)
+{
+   if (!cmd->pons_c4.armed || cmd->pons_c4.decided)
+      return;
+   cmd->pons_c4.decided = true;
+   const int mode = pons_c4_mode();
+   const char *why = NULL;
+   if (mode != 2)
+      why = mode == 1 ? "mode 1 (safe): copy kept" : "G2 mode: original path";
+   else if (cmd->pons_c4.nplain)
+      why = cmd->pons_c4.why ? cmd->pons_c4.why : "the copy RT was read without redirect";
+   else if (cmd->pons_c4.unsafe)
+      why = cmd->pons_c4.why ? cmd->pons_c4.why : "unknown command after the copy";
+   else if (!cmd->pons_c4.nfused)
+      why = "no reader was redirected";
+   const bool skip = why == NULL;
+   if (skip)
+      *cmd->pons_c4.copy_val = 0;   /* skip the copy draw */
+   uint64_t sk, kp;
+   {
+      std::lock_guard<std::mutex> g(s_c4a.mtx);
+      if (skip)
+         s_c4a.skipped++;
+      else
+         s_c4a.kept++;
+      sk = s_c4a.skipped;
+      kp = s_c4a.kept;
+      if (s_c4a.seq == cmd->pons_c4.seq)
+         s_c4a.valid = false;
+   }
+   if (cmd->pons_c4.g2_reader_sample) {
+      pons_c4_g2_drop(cmd->pons_c4.g2_reader_sample,
+                      "no reader pass with 1 x B10G11R11 WxH RT after the copy");
+      cmd->pons_c4.g2_reader_sample = 0;
+   }
+   if (pons_c4_log_on())
+      fprintf(stderr, "[TU_FUSE_COPY] copy#%llu %s%s at %s: readers fused=%u orig/other=%u%s%s "
+              "(skipped=%llu kept=%llu)\n", (unsigned long long) cmd->pons_c4.seq,
+              skip ? "SKIPPED (v2)" : "KEPT: ", skip ? "" : why, at,
+              cmd->pons_c4.nfused, cmd->pons_c4.nplain,
+              cmd->pons_c4.unsafe_tag ? ", unknown op " : "",
+              cmd->pons_c4.unsafe_tag ? cmd->pons_c4.unsafe_tag : "",
+              (unsigned long long) sk, (unsigned long long) kp);
+}
+
+static void
+pons_c4_note(struct tu_cmd_buffer *cmd, bool plain, const char *why)
+{
+   if (plain)
+      cmd->pons_c4.nplain++;
+   else
+      cmd->pons_c4.unsafe = true;
+   if (!cmd->pons_c4.why)
+      cmd->pons_c4.why = why;
+}
+
+/* Primary, render pass instance begins: note its shape (for a copy secondary
+ * executed in it); while armed, check its attachments against the copy RT
+ * and the copy source. */
+static void
+pons_c4_on_begin_rendering(struct tu_cmd_buffer *cmd, const VkRenderingInfo *ri)
+{
+   if (cmd->pons_c4.force)
+      return;
+   const char *why = NULL;
+   uint32_t w = 0, h = 0;
+   uint64_t va = 0, lo = 0, hi = 0;
+   if (!(ri->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
+       (ri->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+      why = "render pass flags";
+   else if (ri->colorAttachmentCount != 1 || ri->layerCount != 1 || ri->viewMask)
+      why = "render pass attachment count / layers";
+   else if ((ri->pDepthAttachment && ri->pDepthAttachment->imageView) ||
+            (ri->pStencilAttachment && ri->pStencilAttachment->imageView))
+      why = "render pass has depth/stencil";
+   else {
+      const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[0];
+      VK_FROM_HANDLE(tu_image_view, iv, a->imageView);
+      if (!iv || iv->vk.format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+          iv->image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+          a->resolveMode != VK_RESOLVE_MODE_NONE) {
+         why = "colour attachment is not B10G11R11 1x";
+      } else {
+         w = iv->vk.extent.width;
+         h = iv->vk.extent.height;
+         va = iv->view.base_addr;
+         pons_c4_img_range(iv->image, &lo, &hi);
+         if (ri->renderArea.offset.x || ri->renderArea.offset.y ||
+             ri->renderArea.extent.width != w || ri->renderArea.extent.height != h)
+            why = "render area is not the whole attachment";
+      }
+   }
+   cmd->pons_c4.cur_why = why;
+   cmd->pons_c4.cur_w = w;
+   cmd->pons_c4.cur_h = h;
+   cmd->pons_c4.cur_va = va;
+   cmd->pons_c4.cur_lo = lo;
+   cmd->pons_c4.cur_hi = hi;
+   cmd->pons_c4.cur_r11 = false;
+   if (!cmd->pons_c4.armed || cmd->pons_c4.decided)
+      return;
+   bool r11 = false, r0 = false;
+   auto chk = [&](VkImageView v) {
+      VK_FROM_HANDLE(tu_image_view, iv, v);
+      if (!iv || !iv->image)
+         return;
+      uint64_t a, b;
+      pons_c4_img_range(iv->image, &a, &b);
+      if (pons_c4_overlap(a, b, cmd->pons_c4.dst_lo, cmd->pons_c4.dst_hi))
+         r11 = true;
+      if (cmd->pons_c4.src_va >= a && cmd->pons_c4.src_va < b)
+         r0 = true;
+   };
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+      chk(ri->pColorAttachments[i].imageView);
+      chk(ri->pColorAttachments[i].resolveImageView);
+   }
+   if (ri->pDepthAttachment) {
+      chk(ri->pDepthAttachment->imageView);
+      chk(ri->pDepthAttachment->resolveImageView);
+   }
+   if (ri->pStencilAttachment) {
+      chk(ri->pStencilAttachment->imageView);
+      chk(ri->pStencilAttachment->resolveImageView);
+   }
+   if (r0 && !cmd->pons_c4.r0_dirty) {
+      cmd->pons_c4.r0_dirty = true;
+      if (pons_c4_log_on())
+         fprintf(stderr, "[TU_FUSE_COPY] copy#%llu: a render pass writes the copy source; "
+                 "later readers keep the original path\n",
+                 (unsigned long long) cmd->pons_c4.seq);
+   }
+   /* settled at the pass's vkCmdExecuteCommands (a new copy) or its end */
+   cmd->pons_c4.cur_r11 = r11;
+}
+
+/* Primary, render pass instance ended (after it was emitted) */
+static void
+pons_c4_on_end_rendering(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->pons_c4.force || !cmd->pons_c4.cur_r11)
+      return;
+   cmd->pons_c4.cur_r11 = false;
+   if (cmd->pons_c4.armed && !cmd->pons_c4.decided) {
+      pons_c4_note(cmd, false, "another render pass writes the copy RT");
+      pons_c4_finalize(cmd, "copy RT rewrite");
+   }
+}
+
+/* Executing the copy secondary: seal the previous copy, arm this one. */
+static void
+pons_c4_exec_copy(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec, uint32_t count)
+{
+   const bool prim = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   const uint32_t mask = (1u << PONS_C4_PRED_COPY) | (1u << PONS_C4_PRED_PROBE);
+   if (cmd->pons_c4.force) {
+      tu7_set_pred_mask(&cmd->draw_cs, mask,
+                        cmd->pons_c4.force == 3 ? (1u << PONS_C4_PRED_PROBE)
+                                                : (1u << PONS_C4_PRED_COPY));
+      return;
+   }
+   if (prim && cmd->pons_c4.armed && !cmd->pons_c4.decided)
+      pons_c4_finalize(cmd, "next copy");
+   const char *why = NULL;
+   if (!prim)
+      why = "nested secondary";
+   else if (cmd->pons_c4.cur_why)
+      why = cmd->pons_c4.cur_why;
+   else if (cmd->pons_c4.cur_w != sec->pons_c4.copy_w ||
+            cmd->pons_c4.cur_h != sec->pons_c4.copy_h)
+      why = "copy pass extent != its viewport";
+   else if (count != 1)
+      why = "more than one secondary in the copy pass";
+   else if (sec->state.rp.drawcall_count != (sec->pons_c4.has_probe ? 2u : 1u))
+      why = "copy secondary holds other draws";
+   else if (cmd->lpac_active && !cmd->lpac_sealed)
+      why = "v119 LPAC prefix still open";
+   else if (sec->pons_c4.src_va >= cmd->pons_c4.cur_lo &&
+            sec->pons_c4.src_va < cmd->pons_c4.cur_hi)
+      why = "copy source is in the RT image";
+   tu7_set_pred_mask(&cmd->draw_cs, mask, 1u << PONS_C4_PRED_COPY);
+   uint32_t *val = cmd->draw_cs.cur - 1;   /* host-patchable until submit */
+   if (!prim)
+      return;
+   cmd->pons_c4.armed = false;
+   cmd->pons_c4.cur_r11 = false;
+   if (pons_c4_mode() == 9)
+      pons_c4_g2_poll(cmd->device);
+   uint64_t seq;
+   {
+      std::lock_guard<std::mutex> g(s_c4a.mtx);
+      seq = ++s_c4a.next_seq;
+      if (!why) {
+         s_c4a.valid = true;
+         s_c4a.seq = seq;
+         s_c4a.dst_va = cmd->pons_c4.cur_va;
+         s_c4a.dst_lo = cmd->pons_c4.cur_lo;
+         s_c4a.dst_hi = cmd->pons_c4.cur_hi;
+         s_c4a.src_va = sec->pons_c4.src_va;
+         memcpy(s_c4a.src_desc, sec->pons_c4.src_desc, sizeof(s_c4a.src_desc));
+         s_c4a.W = cmd->pons_c4.cur_w;
+         s_c4a.H = cmd->pons_c4.cur_h;
+      } else {
+         s_c4a.valid = false;
+      }
+   }
+   if (why) {
+      if (pons_c4_log_on())
+         fprintf(stderr, "[TU_FUSE_COPY] copy#%llu NOT ARMED: %s\n",
+                 (unsigned long long) seq, why);
+      return;
+   }
+   cmd->pons_c4.armed = true;
+   cmd->pons_c4.decided = false;
+   cmd->pons_c4.r0_dirty = false;
+   cmd->pons_c4.unsafe = false;
+   cmd->pons_c4.unsafe_tag = NULL;
+   cmd->pons_c4.why = NULL;
+   cmd->pons_c4.nfused = 0;
+   cmd->pons_c4.nplain = 0;
+   cmd->pons_c4.seq = seq;
+   cmd->pons_c4.copy_val = val;
+   cmd->pons_c4.dst_va = cmd->pons_c4.cur_va;
+   cmd->pons_c4.dst_lo = cmd->pons_c4.cur_lo;
+   cmd->pons_c4.dst_hi = cmd->pons_c4.cur_hi;
+   cmd->pons_c4.src_va = sec->pons_c4.src_va;
+   cmd->pons_c4.W = cmd->pons_c4.cur_w;
+   cmd->pons_c4.H = cmd->pons_c4.cur_h;
+   cmd->pons_c4.g2_reader_sample = 0;
+   if (pons_c4_mode() == 9) {
+      uint32_t sample;
+      unsigned kind;
+      if (pons_c4_g2_want(&sample, &kind, sec->pons_c4.has_probe)) {
+         if (kind == 1) {
+            cmd->pons_c4.g2_sec = sec;
+            cmd->pons_c4.g2_sample = sample;
+            cmd->pons_c4.g2_kind = 1;
+         } else {
+            cmd->pons_c4.g2_reader_sample = sample;
+         }
+      }
+   }
+   if (pons_c4_log_on())
+      fprintf(stderr, "[TU_FUSE_COPY] copy#%llu armed (rt 0x%llx %ux%u, src 0x%llx%s)\n",
+              (unsigned long long) seq, (unsigned long long) cmd->pons_c4.dst_va,
+              cmd->pons_c4.W, cmd->pons_c4.H, (unsigned long long) cmd->pons_c4.src_va,
+              sec->pons_c4.has_probe ? ", G2 probe region" : "");
+}
+
+/* Executing a reader secondary: ORIG or FUSED */
+static void
+pons_c4_exec_reader(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec, uint32_t count)
+{
+   const uint32_t mask = (1u << PONS_C4_PRED_ORIG) | (1u << PONS_C4_PRED_FUSED);
+   unsigned sel = PONS_C4_PRED_ORIG;
+   if (cmd->pons_c4.force) {
+      sel = cmd->pons_c4.force == 2 ? PONS_C4_PRED_FUSED : PONS_C4_PRED_ORIG;
+   } else if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && cmd->pons_c4.armed &&
+              !cmd->pons_c4.decided) {
+      const char *why = NULL;
+      if (cmd->pons_c4.cur_r11)
+         why = "the reader pass writes the copy RT";
+      else if (sec->pons_c4.claim_seq != cmd->pons_c4.seq)
+         why = "reader secondary recorded against another copy";
+      else if (count != 1)
+         why = "more than one secondary in the reader pass";
+      else if (sec->state.rp.drawcall_count != 2)
+         why = "reader secondary holds other draws";
+      else if (sec->pons_c4.n_plain || sec->pons_c4.n_unscanned || sec->pons_c4.scan_mixed) {
+         why = "reader secondary holds other draws";
+         if (!cmd->pons_c4.why) {   /* PONS v129c: name the reader */
+            pons_touch_hit_str(cmd->pons_c4.why_buf, sizeof(cmd->pons_c4.why_buf),
+                               sec->pons_c4.n_plain
+                                  ? "reader secondary holds another draw that reads the copy RT"
+                                  : "reader secondary holds draws not scanned against the copy",
+                               sec, &sec->pons_c4.plain_hit);
+            why = cmd->pons_c4.why_buf;
+         }
+      }
+      else if (cmd->pons_c4.r0_dirty)
+         why = "the copy source was written after the copy";
+      else if (pons_c4_mode() == 9) {
+         why = "G2 mode: original path";
+         if (cmd->pons_c4.g2_reader_sample && !cmd->pons_c4.g2_sec &&
+             !cmd->pons_c4.cur_why && cmd->pons_c4.cur_w == cmd->pons_c4.W &&
+             cmd->pons_c4.cur_h == cmd->pons_c4.H) {
+            cmd->pons_c4.g2_sec = sec;
+            cmd->pons_c4.g2_sample = cmd->pons_c4.g2_reader_sample;
+            cmd->pons_c4.g2_kind = 2;
+            cmd->pons_c4.g2_reader_sample = 0;
+            why = "G2 mode: original path + orig/fused scratch renders";
+         }
+      } else {
+         sel = PONS_C4_PRED_FUSED;
+      }
+      if (sel == PONS_C4_PRED_FUSED)
+         cmd->pons_c4.nfused++;
+      else
+         pons_c4_note(cmd, true, why);
+      if (pons_c4_log_on())
+         fprintf(stderr, "[TU_FUSE_COPY] copy#%llu reader %s%s%s (set %u desc %u)\n",
+                 (unsigned long long) cmd->pons_c4.seq,
+                 sel == PONS_C4_PRED_FUSED ? "FUSED (reads the copy source)" : "ORIG",
+                 why ? ": " : "", why ? why : "", sec->pons_c4.rd_set,
+                 sec->pons_c4.rd_desc);
+   }
+   tu7_set_pred_mask(&cmd->draw_cs, mask, 1u << sel);
+}
+
+/* Primary (or secondary), before a secondary is added: predicates for C4
+ * regions; while armed, account for what the secondary reads. */
+static void
+pons_c4_on_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec, uint32_t count)
+{
+   const bool watch = cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                      cmd->pons_c4.armed && !cmd->pons_c4.decided && !cmd->pons_c4.force;
+   if (!(sec->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+      if (watch)
+         pons_c4_note(cmd, false, "a non-render-pass secondary was executed after the copy");
+      return;
+   }
+   if (sec->pons_c4.has_copy) {
+      pons_c4_exec_copy(cmd, sec, count);
+      return;
+   }
+   if (watch && cmd->pons_c4.cur_r11) {
+      cmd->pons_c4.cur_r11 = false;
+      pons_c4_note(cmd, false, "another render pass writes the copy RT");
+      pons_c4_finalize(cmd, "copy RT rewrite");
+   }
+   if (sec->pons_c4.has_reader) {
+      pons_c4_exec_reader(cmd, sec, count);
+      return;
+   }
+   if (!watch)
+      return;
+   if (sec->pons_c4.n_plain && sec->pons_c4.scan_seq == cmd->pons_c4.seq) {
+      const char *w = "a draw outside a redirectable reader reads the copy RT";
+      if (!cmd->pons_c4.why) {   /* PONS v129c: name the reader */
+         pons_touch_hit_str(cmd->pons_c4.why_buf, sizeof(cmd->pons_c4.why_buf), w, sec,
+                            &sec->pons_c4.plain_hit);
+         w = cmd->pons_c4.why_buf;
+      }
+      pons_c4_note(cmd, true, w);
+   }
+   else if (sec->state.rp.drawcall_count &&
+            (sec->pons_c4.n_unscanned || sec->pons_c4.scan_mixed ||
+             sec->pons_c4.scan_seq != cmd->pons_c4.seq))
+      pons_c4_note(cmd, true, "a secondary recorded before the copy was armed");
+}
+
+/* pons_lpac_trace hook: every traced command while armed. */
+void
+pons_c4_on_op(struct tu_cmd_buffer *cmd, const char *t)
+{
+   if (!cmd->pons_c4.armed || cmd->pons_c4.decided || cmd->pons_c4.force || !t)
+      return;
+   if (t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' || !strcmp(t, "TS") ||
+       !strcmp(t, "RP") || !strcmp(t, "c") || !strcmp(t, "C") ||
+       !strcmp(t, "tu_CmdExecuteCommands") ||
+       !strcmp(t, "tu_CmdBeginQueryIndexedEXT") || !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+       !strcmp(t, "tu_CmdResetQueryPool") || !strcmp(t, "tu_CmdCopyQueryPoolResults") ||
+       !strcmp(t, "tu_CmdSetEvent2") || !strcmp(t, "tu_CmdResetEvent2") ||
+       !strcmp(t, "tu_CmdWaitEvents2") || !strcmp(t, "tu_CmdWriteBufferMarker2AMD") ||
+       !strcmp(t, "tu_CmdCopyBuffer2") || !strcmp(t, "tu_CmdUpdateBuffer") ||
+       !strcmp(t, "tu_cmd_fill_buffer") || !strcmp(t, "tu_CmdFillBuffer"))
+      return;   /* no image access */
+   if (!strcmp(t, "tu_CmdBlitImage2") || !strcmp(t, "tu_CmdCopyBufferToImage2") ||
+       !strcmp(t, "tu_CmdCopyImageToBuffer2") || !strcmp(t, "tu_CmdCopyImage2") ||
+       !strcmp(t, "tu_CmdResolveImage2") || !strcmp(t, "tu_CmdClearColorImage") ||
+       !strcmp(t, "tu_CmdClearDepthStencilImage"))
+      return;   /* checked with its images: pons_c4_on_xfer */
+   if (!strcmp(t, "d") || !strcmp(t, "D") || !strcmp(t, "di")) {
+      bool st = false;
+      if (TU_CALLX(cmd->device, pons_c4_sets_touch)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                     cmd->pons_c4.dst_lo, cmd->pons_c4.dst_hi,
+                                                     cmd->pons_c4.src_va, &st))
+         pons_c4_note(cmd, true, "a dispatch reads the copy RT");
+      if (st)
+         cmd->pons_c4.r0_dirty = true;
+      return;
+   }
+   if (!cmd->pons_c4.unsafe_tag)
+      cmd->pons_c4.unsafe_tag = t;
+   pons_c4_note(cmd, false, "unknown command after the copy");
+}
+
+/* pons_rt_xfer hook (tu_clear_blit.cc): image transfers while armed. */
+void
+pons_c4_on_xfer(struct tu_cmd_buffer *cmd, const struct tu_image *src,
+                const struct tu_image *dst)
+{
+   if (!cmd->pons_c4.armed || cmd->pons_c4.decided || cmd->pons_c4.force)
+      return;
+   uint64_t lo, hi;
+   if (src) {
+      pons_c4_img_range(src, &lo, &hi);
+      if (pons_c4_overlap(lo, hi, cmd->pons_c4.dst_lo, cmd->pons_c4.dst_hi))
+         pons_c4_note(cmd, true, "a transfer reads the copy RT");
+   }
+   if (dst) {
+      pons_c4_img_range(dst, &lo, &hi);
+      if (pons_c4_overlap(lo, hi, cmd->pons_c4.dst_lo, cmd->pons_c4.dst_hi))
+         pons_c4_note(cmd, false, "a transfer writes the copy RT");
+      if (cmd->pons_c4.src_va >= lo && cmd->pons_c4.src_va < hi)
+         cmd->pons_c4.r0_dirty = true;
+   }
+}
+
+static void
+pons_c4_on_end_cmdbuf(struct tu_cmd_buffer *cmd)
+{
+   pons_c4_finalize(cmd, "end of command buffer");
+   cmd->pons_c4.armed = false;
+}
+
+/* every draw outside C4 regions (tu6_draw_common), primary or secondary:
+ * does it read the armed copy's RT? */
+template <chip CHIP>
+static void
+pons_c4_scan_draw(struct tu_cmd_buffer *cmd)
+{
+   uint64_t seq = 0, lo = 0, hi = 0;
+   {
+      std::lock_guard<std::mutex> g(s_c4a.mtx);
+      if (s_c4a.valid) {
+         seq = s_c4a.seq;
+         lo = s_c4a.dst_lo;
+         hi = s_c4a.dst_hi;
+      }
+   }
+   if (!seq) {
+      cmd->pons_c4.n_unscanned++;
+      return;
+   }
+   if (cmd->pons_c4.scan_seq && cmd->pons_c4.scan_seq != seq)
+      cmd->pons_c4.scan_mixed = true;
+   cmd->pons_c4.scan_seq = seq;
+   struct pons_touch_hit h = {};   /* PONS v129c: + where, for the KEPT log */
+   if (!pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lo, hi, 0, NULL, &h))
+      return;
+   pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      if (!cmd->pons_c4.n_plain++)
+         cmd->pons_c4.plain_hit = h;
+   } else if (cmd->pons_c4.armed && !cmd->pons_c4.decided && cmd->pons_c4.seq == seq) {
+      const char *w = "a primary draw reads the copy RT";
+      if (!cmd->pons_c4.why) {
+         pons_touch_hit_str(cmd->pons_c4.why_buf, sizeof(cmd->pons_c4.why_buf), w, NULL, &h);
+         w = cmd->pons_c4.why_buf;
+      }
+      pons_c4_note(cmd, true, w);
+   }
+}
+/* ==== end PONS v128 C4 (common) =========================================== */
+
+/* ==== PONS v129 C2h: readers of a skipped C2 producer RT (common) ==========
+ *  - draws in the primary: checked directly against the skip slot;
+ *  - draws in secondaries (which cannot see the primary): scanned, as C4's
+ *    reader scan does (pons_c4_sets_touch), against the watched producer RT
+ *    (s_c2a.watch_*) and counted; the primary checks the counts when it
+ *    executes the secondary.  A draw recorded while nothing was watched, a
+ *    nested execute or a non-render-pass secondary counts as a reader;
+ *  - dispatches (compute sets), render passes ("RP": attachments, legacy
+ *    render passes too) and commands this does not model: pons_c2h_on_op;
+ *  - transfer sources: pons_c2h_on_xfer. */
+/* PONS v129b: the draw / dispatch being recorded (FS or CS name, blake3) */
+static void
+pons_c2h_hit_ctx(const struct tu_cmd_buffer *cmd, mesa_shader_stage st,
+                 struct pons_touch_hit *h)
+{
+   const struct tu_shader *sh = cmd->state.shaders[st];
+   const struct ir3_shader_variant *v = sh ? sh->variant : NULL;
+   snprintf(h->fs, sizeof(h->fs), "%s", v && v->name && v->name[0] ? v->name : "?");
+   snprintf(h->blake3, sizeof(h->blake3), "%.12s", v ? v->blake3_str : "?");
+   h->draw = cmd->state.rp.drawcall_count;
+   h->region = cmd->pons_c2.fuse_raw != 0 ||
+               (st == MESA_SHADER_FRAGMENT && cmd->pons_gfx_pipeline &&
+                cmd->state.program != &cmd->pons_gfx_pipeline->program);
+}
+
+/* PONS v129b: the RESTORED reason with the reader's details (primary cmd) */
+static const char *
+pons_c2h_why(const struct tu_cmd_buffer *cmd, const char *what, const void *sec,
+             const struct pons_touch_hit *h)
+{
+   static __thread char s_m[704];
+   size_t n = (size_t) snprintf(s_m, sizeof(s_m), "%s", what);
+   if (!h || !h->kind || n >= sizeof(s_m))
+      return s_m;
+   char who[48] = "";
+   if (sec)
+      snprintf(who, sizeof(who), "secondary %p ", sec);
+   n += (size_t) snprintf(s_m + n, sizeof(s_m) - n, "; reader: %sdraw #%u %s (blake3 %s)%s: ",
+                          who, h->draw, h->fs, h->blake3,
+                          h->region ? " in a fusion region" : "");
+   if (n >= sizeof(s_m))
+      return s_m;
+   if (h->kind == 1)
+      n += (size_t) snprintf(s_m + n, sizeof(s_m) - n,
+                             "s%u.b%u[%u] %s va 0x%llx (hw fmt %u, %ux%u)", h->set,
+                             h->binding, h->elem, h->type ? h->type : "?",
+                             (unsigned long long) h->va, h->hw, h->w, h->h);
+   else if (h->kind == 2)
+      n += (size_t) snprintf(s_m + n, sizeof(s_m) - n,
+                             "set %u bound by iova 0x%llx is not CPU-readable (counted as a read)",
+                             h->set, (unsigned long long) h->va);
+   else if (h->kind == 3)
+      n += (size_t) snprintf(s_m + n, sizeof(s_m) - n,
+                             "s%u.b%u is MUTABLE (counted as a read)", h->set, h->binding);
+   else
+      n += (size_t) snprintf(s_m + n, sizeof(s_m) - n,
+                             "more than 4096 image descriptors bound (counted as a read)");
+   if (n < sizeof(s_m))
+      snprintf(s_m + n, sizeof(s_m) - n, "; skipped RT: img 0x%llx..0x%llx %ux%u B10G11R11",
+               (unsigned long long) cmd->pons_c2.skip_lo,
+               (unsigned long long) cmd->pons_c2.skip_hi, cmd->pons_c2.skip_w,
+               cmd->pons_c2.skip_h);
+   return s_m;
+}
+
+template <chip CHIP>
+static void
+pons_c2h_scan_draw(struct tu_cmd_buffer *cmd)
+{
+   struct pons_touch_hit h = {};   /* PONS v129b: + where */
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      if (cmd->pons_c2.skip_on &&
+          pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                     cmd->pons_c2.skip_lo, cmd->pons_c2.skip_hi, 0, NULL,
+                                     &h)) {
+         pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+         pons_c2h_restore(cmd, pons_c2h_why(cmd, "a draw in the primary reads the skipped "
+                                                 "producer RT", NULL, &h));
+      }
+      if (cmd->pons_c2.skip_on && cmd->pons_c2b.skip_on &&   /* PONS v130 C2b */
+          pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                     cmd->pons_c2b.skip_lo, cmd->pons_c2b.skip_hi, 0, NULL,
+                                     &h)) {
+         pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+         pons_c2h_restore(cmd, pons_c2h_why(cmd, "a draw in the primary reads the skipped "
+                                                 "MB#2 RT", NULL, &h));
+      }
+      return;
+   }
+   if (!cmd->pons_c2.sk_first[0]) {   /* PONS v129b: names the secondary in the logs */
+      struct pons_touch_hit f = {};
+      pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &f);
+      snprintf(cmd->pons_c2.sk_first, sizeof(cmd->pons_c2.sk_first), "%s (blake3 %s)", f.fs,
+               f.blake3);
+   }
+   uint64_t seq, lo, hi, lo2, hi2;
+   {
+      std::lock_guard<std::mutex> g(s_c2a.mtx);
+      seq = s_c2a.watch_seq;
+      lo = s_c2a.watch_lo;
+      hi = s_c2a.watch_hi;
+      lo2 = s_c2a.watch_lo2;   /* PONS v130 C2b */
+      hi2 = s_c2a.watch_hi2;
+   }
+   if (!seq) {
+      cmd->pons_c2.sk_unscanned++;
+      return;
+   }
+   if (cmd->pons_c2.sk_seq && cmd->pons_c2.sk_seq != seq)
+      cmd->pons_c2.sk_mixed = true;
+   cmd->pons_c2.sk_seq = seq;
+   if (pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lo, hi, 0, NULL, &h)) {
+      if (!cmd->pons_c2.sk_hit.kind) {   /* PONS v129b: the first one, for the log */
+         pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+         cmd->pons_c2.sk_hit = h;
+      }
+      cmd->pons_c2.sk_hits++;
+   }
+   if (hi2 && pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lo2, hi2, 0,
+                                         NULL, NULL))
+      cmd->pons_c2b.sk_hits++;   /* PONS v130 C2b: the MB#2 RT */
+}
+
+/* vkCmdExecuteCommands, before pons_c2_on_exec (so the consumer whose
+ * decision sets the slot is not checked against it). */
+static void
+pons_c2h_on_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec)
+{
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      cmd->pons_c2.sk_unscanned++;   /* nested: sec's counts do not reach a primary */
+      return;
+   }
+   if (!cmd->pons_c2.skip_on || cmd->pons_c2.force)
+      return;
+   const uint64_t n = cmd->pons_c2.skip_seq;
+   const char *why = NULL;
+   const struct pons_touch_hit *h = NULL;   /* PONS v129b: the reader, for the log */
+   static __thread char s_u[256];
+   if (!(sec->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+      snprintf(s_u, sizeof(s_u), "a non-render-pass secondary was executed after the consumer "
+               "(secondary %p, first draw %s)", (void *) sec,
+               sec->pons_c2.sk_first[0] ? sec->pons_c2.sk_first : "-");
+      why = s_u;
+   } else if (sec->pons_c2.plain_seq == n) {
+      why = sec->pons_c2.plain_claimed
+               ? "a second consumer secondary samples the skipped producer RT "
+                 "(plain draw: armed producer already claimed)"
+               : "a consumer draw kept plain samples the skipped producer RT";
+      h = &sec->pons_c2.sk_hit;
+   } else if (sec->pons_c2.sk_hits && sec->pons_c2.sk_seq == n && !sec->pons_c2.sk_mixed) {
+      why = "a draw in a later secondary reads the skipped producer RT";
+      h = &sec->pons_c2.sk_hit;
+   } else if (cmd->pons_c2b.skip_on && sec->pons_c2.sk_seq == n && !sec->pons_c2.sk_mixed &&
+              (sec->pons_c2b.sk_hits || sec->pons_c2b.plain_seq == n)) {
+      why = "a draw in a later secondary reads the skipped MB#2 RT";   /* PONS v130 C2b */
+   } else if (sec->pons_c2.sk_unscanned || sec->pons_c2.sk_mixed ||
+              (sec->state.rp.drawcall_count && sec->pons_c2.sk_seq != n)) {
+      snprintf(s_u, sizeof(s_u), "a secondary with draws not scanned against the skipped "
+               "producer RT (secondary %p, first draw %s: draws=%u unscanned=%u mixed=%u, "
+               "scanned against bloom#%llu)", (void *) sec,
+               sec->pons_c2.sk_first[0] ? sec->pons_c2.sk_first : "-",
+               sec->state.rp.drawcall_count, sec->pons_c2.sk_unscanned,
+               (unsigned) sec->pons_c2.sk_mixed, (unsigned long long) sec->pons_c2.sk_seq);
+      why = s_u;
+   }
+   if (why)
+      pons_c2h_restore(cmd, h ? pons_c2h_why(cmd, why, sec, h) : why);
+}
+
+/* pons_lpac_trace hook while the slot is active */
+void
+pons_c2h_on_op(struct tu_cmd_buffer *cmd, const char *t)
+{
+   if (!cmd->pons_c2.skip_on || !t)
+      return;
+   if (!strcmp(t, "RP")) {   /* a render pass is emitted: its attachments */
+      const struct tu_render_pass *pass = cmd->state.pass;
+      for (uint32_t a = 0; pass && cmd->state.attachments && a < pass->attachment_count; a++) {
+         const struct tu_image_view *iv = cmd->state.attachments[a];
+         if (iv && iv->image && ((iv->image->iova < cmd->pons_c2.skip_hi &&
+             cmd->pons_c2.skip_lo < iv->image->iova + iv->image->total_size) ||
+             (cmd->pons_c2b.skip_on &&   /* PONS v130 C2b: or the skipped MB#2 RT */
+              iv->image->iova < cmd->pons_c2b.skip_hi &&
+              cmd->pons_c2b.skip_lo < iv->image->iova + iv->image->total_size))) {
+            pons_c2h_restore(cmd, "a render pass uses the skipped producer RT as an attachment");
+            return;
+         }
+      }
+      return;
+   }
+   if (t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' || !strcmp(t, "TS") ||
+       !strcmp(t, "c") || !strcmp(t, "C") || !strcmp(t, "tu_CmdExecuteCommands") ||
+       !strcmp(t, "tu_CmdBeginQueryIndexedEXT") || !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+       !strcmp(t, "tu_CmdResetQueryPool") || !strcmp(t, "tu_CmdCopyQueryPoolResults") ||
+       !strcmp(t, "tu_CmdSetEvent2") || !strcmp(t, "tu_CmdResetEvent2") ||
+       !strcmp(t, "tu_CmdWaitEvents2") || !strcmp(t, "tu_CmdWriteBufferMarker2AMD") ||
+       !strcmp(t, "tu_CmdCopyBuffer2") || !strcmp(t, "tu_CmdUpdateBuffer") ||
+       !strcmp(t, "tu_cmd_fill_buffer") || !strcmp(t, "tu_CmdFillBuffer") ||
+       !strcmp(t, "tu_CmdBeginConditionalRenderingEXT"))
+      return;   /* no image read (secondaries: pons_c2h_on_exec) */
+   if (!strcmp(t, "tu_CmdBlitImage2") || !strcmp(t, "tu_CmdCopyBufferToImage2") ||
+       !strcmp(t, "tu_CmdCopyImageToBuffer2") || !strcmp(t, "tu_CmdCopyImage2") ||
+       !strcmp(t, "tu_CmdResolveImage2") || !strcmp(t, "tu_CmdClearColorImage") ||
+       !strcmp(t, "tu_CmdClearDepthStencilImage"))
+      return;   /* checked with its images: pons_c2h_on_xfer */
+   if (!strcmp(t, "d") || !strcmp(t, "D") || !strcmp(t, "di")) {
+      struct pons_touch_hit h = {};   /* PONS v129b: + where */
+      if (TU_CALLX(cmd->device, pons_fuse_sets_touch)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                       cmd->pons_c2.skip_lo,
+                                                       cmd->pons_c2.skip_hi, 0, NULL, &h)) {
+         pons_c2h_hit_ctx(cmd, MESA_SHADER_COMPUTE, &h);
+         pons_c2h_restore(cmd, pons_c2h_why(cmd, "a dispatch reads the skipped producer RT",
+                                            NULL, &h));
+      }
+      if (cmd->pons_c2.skip_on && cmd->pons_c2b.skip_on &&   /* PONS v130 C2b */
+          TU_CALLX(cmd->device, pons_fuse_sets_touch)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                       cmd->pons_c2b.skip_lo,
+                                                       cmd->pons_c2b.skip_hi, 0, NULL, &h)) {
+         pons_c2h_hit_ctx(cmd, MESA_SHADER_COMPUTE, &h);
+         pons_c2h_restore(cmd, pons_c2h_why(cmd, "a dispatch reads the skipped MB#2 RT",
+                                            NULL, &h));
+      }
+      return;
+   }
+   static __thread char s_m[128];
+   snprintf(s_m, sizeof(s_m), "a command the watch does not model ran after the consumer (%s)",
+            t);
+   pons_c2h_restore(cmd, s_m);
+}
+
+/* pons_rt_xfer hook while the slot is active: a transfer that reads the RT
+ * (a write of it is no read of the stale content; a later read is caught) */
+void
+pons_c2h_on_xfer(struct tu_cmd_buffer *cmd, const char *op, const struct tu_image *src,
+                 const struct tu_image *dst)
+{
+   (void) dst;
+   if (!cmd->pons_c2.skip_on || !src)
+      return;
+   if ((src->iova < cmd->pons_c2.skip_hi &&
+        cmd->pons_c2.skip_lo < src->iova + src->total_size) ||
+       (cmd->pons_c2b.skip_on &&   /* PONS v130 C2b: or the skipped MB#2 RT */
+        src->iova < cmd->pons_c2b.skip_hi &&
+        cmd->pons_c2b.skip_lo < src->iova + src->total_size)) {
+      static __thread char s_m[96];
+      snprintf(s_m, sizeof(s_m), "a transfer (%s) reads the skipped producer RT",
+               op ? op : "?");
+      pons_c2h_restore(cmd, s_m);
+   }
+}
+/* ==== end PONS v129 C2h (readers) ========================================= */
+
 template <chip CHIP>
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
+   if (__builtin_expect(cmd_buffer->pons_c1.armed, 0))   /* PONS v122 C1 */
+      pons_c1_on_end_cmdbuf(cmd_buffer);
+   if (__builtin_expect(cmd_buffer->pons_c2.armed || cmd_buffer->pons_c2.skip_on ||
+                        cmd_buffer->pons_c2b.armed, 0))   /* + PONS v130 C2b */
+      pons_c2_on_end_cmdbuf(cmd_buffer);   /* PONS v127 C2; PONS v129 C2h: + skip slot */
+   if (__builtin_expect(cmd_buffer->pons_c4.armed, 0))   /* PONS v128 C4 */
+      pons_c4_on_end_cmdbuf(cmd_buffer);
 
    /* We currently flush CCU at the end of the command buffer, like
     * what the blob does. There's implicit synchronization around every
@@ -5571,7 +9403,15 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
       cmd_buffer->state.cache.flush_bits |=
          TU_CMD_FLAG_CCU_CLEAN_COLOR |
          TU_CMD_FLAG_CCU_CLEAN_DEPTH;
+      cmd_buffer->state.wf_in_end_flush = true;
       tu_emit_cache_flush<CHIP>(cmd_buffer);
+      cmd_buffer->state.wf_in_end_flush = false;
+   }
+   if (__builtin_expect(cmd_buffer->state.wf_cmd_iova1 != 0, 0) &&
+       cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      tu_cs_emit_wfi(&cmd_buffer->cs);
+      cmd_buffer->cs.reg_to_mem(cmd_buffer->state.wf_cmd_iova1, CP_ALWAYS_ON_COUNTER(CHIP));
+      cmd_buffer->state.wf_cmd_iova1 = 0;
    }
 
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
@@ -5590,6 +9430,9 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
          cmd_buffer->state.pass ? &cmd_buffer->draw_cs : &cmd_buffer->cs);
    }
 
+   if (!cmd_buffer->lpac_sealed)
+      tu_lpac_seal(cmd_buffer);
+
    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
       tu_cmd_buffer_status_gpu_write(cmd_buffer, TU_CMD_BUFFER_STATUS_IDLE);
 
@@ -5597,8 +9440,8 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
    tu_cs_end(&cmd_buffer->draw_cs);
    tu_cs_end(&cmd_buffer->draw_epilogue_cs);
 
-   for (struct tu_cs *cs : { &cmd_buffer->cs, &cmd_buffer->draw_cs, &cmd_buffer->draw_epilogue_cs,
-                             &cmd_buffer->tile_store_cs, &cmd_buffer->sub_cs }) {
+   for (struct tu_cs *cs : { &cmd_buffer->cs, &cmd_buffer->lpac_cs, &cmd_buffer->draw_cs,
+                             &cmd_buffer->draw_epilogue_cs, &cmd_buffer->tile_store_cs, &cmd_buffer->sub_cs }) {
       VkResult result = tu_cs_get_status(cs);
       if (result != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd_buffer->vk, result);
@@ -5721,15 +9564,21 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
       cmd->state.shaders[MESA_SHADER_COMPUTE] =
          pipeline->shaders[MESA_SHADER_COMPUTE];
-      tu_cs_emit_state_ib(&cmd->cs,
-                          pipeline->shaders[MESA_SHADER_COMPUTE]->state);
       cmd->state.compute_load_state = pipeline->load_state;
+      if (cmd->lpac_active && !cmd->lpac_sealed) {
+         cmd->state.cs_pipeline_dirty = true;
+      } else {
+         tu_cs_emit_state_ib(&cmd->cs,
+                             pipeline->shaders[MESA_SHADER_COMPUTE]->state);
+         cmd->state.cs_pipeline_dirty = false;
+      }
       return;
    }
 
    assert(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
 
    struct tu_graphics_pipeline *gfx_pipeline = tu_pipeline_to_graphics(pipeline);
+   cmd->pons_gfx_pipeline = pipeline;   /* PONS v129 C2h: its static blend state */
    cmd->state.dirty |= TU_CMD_DIRTY_DESC_SETS | TU_CMD_DIRTY_SHADER_CONSTS |
                        TU_CMD_DIRTY_VS_PARAMS | TU_CMD_DIRTY_PROGRAM;
 
@@ -6060,7 +9909,7 @@ gfx_write_access(VkAccessFlags2 flags, VkPipelineStageFlags2 stages,
 static enum tu_cmd_access_mask
 vk2tu_access(VkAccessFlags2 flags, VkAccessFlags3KHR flags2,
              VkPipelineStageFlags2 stages, bool image_only, bool gmem,
-             bool sparse_aliasing)
+             bool sparse_aliasing, int transfer_mode = 0)
 {
    BITMASK_ENUM(tu_cmd_access_mask) mask = 0;
 
@@ -6224,6 +10073,10 @@ vk2tu_access(VkAccessFlags2 flags, VkAccessFlags3KHR flags2,
                            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)) {
       if (gmem) {
          mask |= TU_ACCESS_SYSMEM_WRITE;
+      } else if (transfer_mode == 2) {
+         /* Vacuous TRANSFER_WRITE: neither r2d/r3d nor CS copy dirtied this domain */
+      } else if (transfer_mode == 1) {
+         mask |= sparse_aliasing ? TU_ACCESS_UCHE_INCOHERENT_WRITE : TU_ACCESS_UCHE_WRITE;
       } else if (image_only && !sparse_aliasing) {
          /* Because we always split up blits/copies of images involving
           * multiple layers, we always access each layer in the same way, with
@@ -6449,6 +10302,13 @@ tu_render_pass_state_merge(struct tu_cmd_buffer *cmd, const struct tu_render_pas
       dst->force_render_mode_reason = src->force_render_mode_reason;
    }
 
+   if (!dst->pons_top_fs[0] && src->pons_top_fs[0])
+      memcpy(dst->pons_top_fs, src->pons_top_fs, sizeof(dst->pons_top_fs));
+   if (src->pons_max_fs_dwords > dst->pons_max_fs_dwords)
+      dst->pons_max_fs_dwords = src->pons_max_fs_dwords;
+   if (!dst->pons_first_fs_dwords && src->pons_first_fs_dwords)
+      dst->pons_first_fs_dwords = src->pons_first_fs_dwords;
+   dst->pons_a2c_draws += src->pons_a2c_draws;
    dst->drawcall_count += src->drawcall_count;
 }
 
@@ -6564,6 +10424,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                       const VkCommandBuffer *pCmdBuffers)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VkResult result;
 
    assert(commandBufferCount > 0);
@@ -6579,6 +10440,13 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < commandBufferCount; i++) {
       VK_FROM_HANDLE(tu_cmd_buffer, secondary, pCmdBuffers[i]);
+      if (__builtin_expect(pons_c4_mode() != 0, 0))   /* PONS v128 C4 */
+         pons_c4_on_exec(cmd, secondary, commandBufferCount);
+      if (__builtin_expect(pons_c2_mode() == 2, 0))   /* PONS v129 C2h */
+         pons_c2h_on_exec(cmd, secondary);
+      if (__builtin_expect(cmd->pons_c2b.armed && !cmd->pons_c2b.decided &&
+                           cmd->pons_c2b.ended, 0))   /* PONS v130 C2b */
+         pons_c2b_on_window_exec(cmd, secondary);
 
 #ifdef HAVE_PERFETTO
       /* Propagate viewport/scissor state so that we can emit the correct
@@ -6611,8 +10479,17 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          assert(tu_cs_is_empty(&secondary->cs));
 
          tu_render_pass_state_merge(cmd, &secondary->state.rp, &cmd->draw_cs);
+         if (__builtin_expect(pons_rt_on(), 0))   /* PONS v121 G1 */
+            pons_rt_exec(cmd, secondary);
 
          TU_CALLX(cmd->device, tu_lrz_flush_valid_at_secondary_rp_boundary)(cmd, secondary->state.lrz, &cmd->draw_cs);
+
+         if (__builtin_expect(secondary->pons_c1.has_variant, 0))   /* PONS v122 C1 */
+            pons_c1_on_exec(cmd, secondary, commandBufferCount);
+         if (__builtin_expect(secondary->pons_c2.has_prod ||
+                              secondary->pons_c2.has_cons ||
+                              secondary->pons_c2b.has_prod, 0))   /* PONS v127 C2, v130 C2b */
+            pons_c2_on_exec(cmd, secondary, commandBufferCount);
 
          result = tu_cs_add_entries(&cmd->draw_cs, &secondary->draw_cs);
          if (result != VK_SUCCESS) {
@@ -6809,6 +10686,11 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
 
          cmd->state.total_renderpasses += secondary->state.total_renderpasses;
          cmd->state.total_dispatches += secondary->state.total_dispatches;
+         cmd->state.transfer_ccu_dirty |= secondary->state.transfer_ccu_dirty;
+         cmd->state.buf_transfer_ccu_dirty |= secondary->state.buf_transfer_ccu_dirty;
+         cmd->state.cs_buf_uche_dirty |= secondary->state.cs_buf_uche_dirty;
+         cmd->state.pending_r2d_inval |= secondary->state.pending_r2d_inval;
+         cmd->state.cs_pipeline_dirty |= secondary->state.cs_pipeline_dirty;
       }
 
       cmd->state.index_size = secondary->state.index_size; /* for restart index update */
@@ -6856,11 +10738,11 @@ tu_subpass_barrier(struct tu_cmd_buffer *cmd_buffer,
    BITMASK_ENUM(tu_cmd_access_mask) src_flags =
       vk2tu_access(barrier->src_access_mask, barrier->src_access_mask2,
                    src_stage_vk, false, false,
-                   cmd_buffer->device->vk.enabled_features.sparseResidencyAliased);
+                   tu_device_has_sparse_aliasing(cmd_buffer->device));
    BITMASK_ENUM(tu_cmd_access_mask) dst_flags =
       vk2tu_access(barrier->dst_access_mask, barrier->dst_access_mask2,
                    dst_stage_vk, false, false,
-                   cmd_buffer->device->vk.enabled_features.sparseResidencyAliased);
+                   tu_device_has_sparse_aliasing(cmd_buffer->device));
 
    if (barrier->incoherent_ccu_color)
       src_flags |= TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE;
@@ -6872,7 +10754,7 @@ tu_subpass_barrier(struct tu_cmd_buffer *cmd_buffer,
     */
    if (barrier->read_only_input_attachments &&
        (dst_flags & TU_ACCESS_UCHE_READ_GMEM)) {
-      if (cmd_buffer->device->vk.enabled_features.sparseResidencyAliased)
+      if (tu_device_has_sparse_aliasing(cmd_buffer->device))
          dst_flags |= TU_ACCESS_UCHE_INCOHERENT_READ;
       else
          dst_flags |= TU_ACCESS_UCHE_READ;
@@ -7413,6 +11295,13 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+
+   if (__builtin_expect(cmd->pons_c1.armed, 0))   /* PONS v122 C1 */
+      pons_c1_on_begin_rendering(cmd, pRenderingInfo);
+   if (__builtin_expect(pons_c2_mode() != 0, 0))   /* PONS v127 C2 */
+      pons_c2_on_begin_rendering(cmd, pRenderingInfo);
+   if (__builtin_expect(pons_c4_mode() != 0, 0))   /* PONS v128 C4 */
+      pons_c4_on_begin_rendering(cmd, pRenderingInfo);
 
    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
@@ -8729,6 +12618,82 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
    }
 }
 
+
+#include <mutex>
+#include <unordered_map>
+namespace {
+struct PonsShaderProf {
+   uint32_t stage;
+   uint64_t calls;
+   uint64_t units; /* verts or workgroups */
+   uint64_t indirect;
+   uint32_t instrs, nops, pre, ep, waves, stp, ldp, sstall, systall, pf, constlen;
+   int32_t max_reg;
+   uint32_t lx, ly, lz;
+   char name[40];
+   char blake3[16];
+};
+static int s_pons_gpu_prof = -1;
+static std::mutex s_pons_prof_mtx;
+static std::unordered_map<uint64_t, PonsShaderProf> s_pons_prof_map;
+static uint64_t s_pons_prof_events = 0;
+
+static inline bool pons_gpu_prof_enabled() {
+   if (__builtin_expect(s_pons_gpu_prof < 0, 0)) {
+      const char *v = getenv("TU_GPU_PROF");
+      s_pons_gpu_prof = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_pons_gpu_prof == 1;
+}
+
+static void pons_prof_dump_locked() {
+   FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/gpu_prof_shaders.tsv", "w");
+   if (!f) return;
+   fprintf(f, "stage\tcalls\tunits\tindirect\tinstrs\tnops\tpre\tep\tmax_reg\twaves\tstp\tldp\tsstall\tsystall\tpf\tconstlen\tlx\tly\tlz\tname\tblake3\n");
+   for (const auto &kv : s_pons_prof_map) {
+      const auto &e = kv.second;
+      fprintf(f, "%u\t%llu\t%llu\t%llu\t%u\t%u\t%u\t%u\t%d\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%s\t%s\n",
+              e.stage, (unsigned long long)e.calls, (unsigned long long)e.units,
+              (unsigned long long)e.indirect, e.instrs, e.nops, e.pre, e.ep,
+              e.max_reg, e.waves, e.stp, e.ldp, e.sstall, e.systall, e.pf, e.constlen,
+              e.lx, e.ly, e.lz, e.name, e.blake3);
+   }
+   fclose(f);
+}
+
+static void pons_prof_record(const struct ir3_shader_variant *v, uint64_t units, bool is_indirect) {
+   if (!v) return;
+   uint64_t key = ((uint64_t)v->type << 56) ^ (uint64_t)(uintptr_t)v;
+   std::lock_guard<std::mutex> lk(s_pons_prof_mtx);
+   auto it = s_pons_prof_map.find(key);
+   if (it == s_pons_prof_map.end()) {
+      PonsShaderProf e = {};
+      e.stage = (uint32_t)v->type;
+      e.instrs = v->info.instrs_count;
+      e.nops = v->info.nops_count;
+      e.pre = v->info.preamble_instrs_count;
+      e.ep = v->info.early_preamble ? 1 : 0;
+      e.max_reg = (int32_t)v->info.max_reg;
+      e.waves = (uint32_t)v->info.max_waves;
+      e.stp = v->info.stp_count;
+      e.ldp = v->info.ldp_count;
+      e.sstall = v->info.sstall;
+      e.systall = v->info.systall;
+      e.pf = v->num_sampler_prefetch;
+      e.constlen = v->info.constlen;
+      e.lx = v->local_size[0]; e.ly = v->local_size[1]; e.lz = v->local_size[2];
+      snprintf(e.name, sizeof(e.name), "%s", v->name ? v->name : "?");
+      snprintf(e.blake3, sizeof(e.blake3), "%.12s", v->blake3_str);
+      it = s_pons_prof_map.emplace(key, e).first;
+   }
+   it->second.calls++;
+   it->second.units += units;
+   if (is_indirect) it->second.indirect++;
+   if ((++s_pons_prof_events & 32767u) == 0u)
+      pons_prof_dump_locked();
+}
+} // anonymous namespace
+
 template <chip CHIP>
 static VkResult
 tu6_draw_common(struct tu_cmd_buffer *cmd,
@@ -8739,6 +12704,19 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 {
    const struct tu_program_state *program = cmd->state.program;
    struct tu_render_pass_state *rp = &cmd->state.rp;
+   if (__builtin_expect(pons_c4_mode() != 0, 0) && !cmd->pons_c4.in_region)   /* PONS v128 C4 */
+      pons_c4_scan_draw<CHIP>(cmd);
+   if (__builtin_expect(pons_c2_mode() == 2, 0))   /* PONS v129 C2h */
+      pons_c2h_scan_draw<CHIP>(cmd);
+   if (__builtin_expect(pons_c2b_mode() != 0, 0) &&
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)   /* PONS v130 C2b */
+      pons_c2b_note_draw(cmd);
+   if (__builtin_expect(pons_gpu_prof_enabled(), 0)) {
+      if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
+         pons_prof_record(cmd->state.shaders[MESA_SHADER_FRAGMENT]->variant, draw_count, draw_count == 0);
+      if (cmd->state.shaders[MESA_SHADER_VERTEX])
+         pons_prof_record(cmd->state.shaders[MESA_SHADER_VERTEX]->variant, draw_count, draw_count == 0);
+   }
 
    trace_start_draw(
       &cmd->rp_trace, &cmd->draw_cs, cmd, draw_count,
@@ -8765,7 +12743,128 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
    }
 
    /* Fill draw stats for autotuner */
+   {
+      const struct tu_shader *fsh = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+      const struct ir3_shader_variant *fv = fsh ? fsh->variant : NULL;
+      if (fv) {
+         if (!rp->pons_first_fs_dwords)
+            rp->pons_first_fs_dwords = fv->info.sizedwords;
+         if (fv->info.sizedwords > rp->pons_max_fs_dwords)
+            rp->pons_max_fs_dwords = fv->info.sizedwords;
+      }
+      {
+         static int s_diag_ui = -1;
+         if (s_diag_ui < 0) { const char *e = getenv("TU_DIAG_V112"); s_diag_ui = (e && e[0] == '1') ? 1 : 0; }
+         if (__builtin_expect(s_diag_ui, 0) && rp->pons_top_fs[0] &&
+             strstr(rp->pons_top_fs, "ac6cdd946453")) {
+            static uint32_t s_ui_draws = 0;
+            if (s_ui_draws < 400u) {
+               const char *fn = (fv && fv->name && fv->name[0]) ? fv->name : ((fv && fv->blake3_str[0]) ? fv->blake3_str : "none");
+               const struct vk_color_blend_state *cb = &cmd->vk.dynamic_graphics_state.cb;
+               const struct vk_color_blend_attachment_state *att = (cb->attachment_count > 0) ? &cb->attachments[0] : NULL;
+               VkRect2D sc = (cmd->vk.dynamic_graphics_state.vp.scissor_count > 0) ? cmd->vk.dynamic_graphics_state.vp.scissors[0] : (VkRect2D){{0,0},{0,0}};
+               if (s_ui_draws >= 250u && s_ui_draws < 310u) {
+                  const struct tu_shader *vsh = cmd->state.shaders[MESA_SHADER_VERTEX];
+                  const struct ir3_shader_variant *vv = vsh ? vsh->variant : NULL;
+                  const char *vn = (vv && vv->name && vv->name[0]) ? vv->name : ((vv && vv->blake3_str[0]) ? vv->blake3_str : "none");
+                  fprintf(stderr, "[TU_DIAG_UI dr=%u rp_dr=%u] fs=%s vs=%s idx=%d cnt=%u dw=%u sc=%d,%d+%ux%u\n",
+                          s_ui_draws, rp->drawcall_count, fn, vn, (int)indexed, draw_count,
+                          fv ? fv->info.sizedwords : 0u,
+                          sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height);
+               }
+               s_ui_draws++;
+            }
+         }
+      }
+      if (__builtin_expect(pons_rp_timing_enabled(), 0)) {
+         if (!rp->pons_top_fs[0]) {
+            const char *fn = (fv && fv->name && fv->name[0]) ? fv->name : ((fv && fv->blake3_str[0]) ? fv->blake3_str : "none");
+            snprintf(rp->pons_top_fs, sizeof(rp->pons_top_fs), "%.15s", fn);
+            const struct tu_render_pass *p = cmd->state.pass;
+            if (p && p->attachment_count == 1 && !vk_format_has_depth(p->attachments[0].format)) {
+               const auto &cb = cmd->vk.dynamic_graphics_state.cb;
+               if (cb.attachment_count > 0) {
+                  const auto &a0 = cb.attachments[0];
+                  static uint32_t s_blend_logged = 0;
+                  if (!strncmp(rp->pons_top_fs, "fs.ac6cdd94", 11) &&
+                      __atomic_fetch_add(&s_blend_logged, 1u, __ATOMIC_RELAXED) < 8u) {
+                     fprintf(stderr, "[TU_PONS_D0_BLEND] fs=%s be=%u sc=%u dc=%u cop=%u sa=%u da=%u aop=%u wm=0x%x a2c=%u\n",
+                             rp->pons_top_fs, (unsigned)a0.blend_enable,
+                             (unsigned)a0.src_color_blend_factor, (unsigned)a0.dst_color_blend_factor,
+                             (unsigned)a0.color_blend_op,
+                             (unsigned)a0.src_alpha_blend_factor, (unsigned)a0.dst_alpha_blend_factor,
+                             (unsigned)a0.alpha_blend_op,
+                             (unsigned)a0.write_mask,
+                             (unsigned)cmd->vk.dynamic_graphics_state.ms.alpha_to_coverage_enable);
+                  }
+               }
+            }
+         }
+         if (cmd->vk.dynamic_graphics_state.ms.alpha_to_coverage_enable) {
+            rp->pons_a2c_draws++;
+            static uint32_t s_a2c_logged = 0;
+            if (__atomic_fetch_add(&s_a2c_logged, 1u, __ATOMIC_RELAXED) < 16u) {
+               const char *fn = (fv && fv->name && fv->name[0]) ? fv->name : ((fv && fv->blake3_str[0]) ? fv->blake3_str : "none");
+               fprintf(stderr, "[TU_PONS_A2C_DRAW] fs=%.15s dr=%u\n", fn, rp->drawcall_count);
+            }
+         }
+      }
+   }
+   if (__builtin_expect(pons_rt_on(), 0))   /* PONS v121 G1 */
+      pons_rt_draw<CHIP>(cmd, indexed, draw_count);
    rp->drawcall_count++;
+   {
+      static int s_fs_prof = -1;
+      if (__builtin_expect(s_fs_prof < 0, 0)) {
+         const char *v = getenv("TU_GPU_PROF");
+         s_fs_prof = (v && v[0] == '2') ? 1 : 0;
+      }
+      if (__builtin_expect(s_fs_prof == 1, 0)) {
+         struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+         const struct ir3_shader_variant *fv = fs ? fs->variant : NULL;
+         const char *fname = (fv && fv->name && fv->name[0]) ? fv->name : ((fv && fv->blake3_str[0]) ? fv->blake3_str : "null_fs");
+         uint32_t w = cmd->state.framebuffer ? cmd->state.framebuffer->width : cmd->state.render_areas[0].extent.width;
+         uint32_t h = cmd->state.framebuffer ? cmd->state.framebuffer->height : cmd->state.render_areas[0].extent.height;
+         uint32_t att = cmd->state.pass ? cmd->state.pass->attachment_count : 0;
+         uint32_t waves = fv ? fv->info.max_waves : 0;
+         uint32_t dwords = fv ? fv->info.sizedwords : 0;
+         uint64_t rph = cmd->state.pass ? cmd->state.pass->autotune_hash : 0;
+         static pthread_mutex_t s_fsp_mtx = PTHREAD_MUTEX_INITIALIZER;
+         struct fsp_ent { uint64_t rph; uint32_t w, h, att, waves, dwords; uint64_t draws; char name[48]; };
+         static struct fsp_ent s_fsp[512];
+         static uint32_t s_fsp_n = 0;
+         static uint64_t s_fsp_tot = 0;
+         pthread_mutex_lock(&s_fsp_mtx);
+         uint32_t found = s_fsp_n;
+         for (uint32_t k = 0; k < s_fsp_n; k++) {
+            if (s_fsp[k].rph == rph && s_fsp[k].w == w && s_fsp[k].h == h &&
+                strncmp(s_fsp[k].name, fname, 47) == 0) {
+               found = k; break;
+            }
+         }
+         if (found < s_fsp_n) {
+            s_fsp[found].draws++;
+         } else if (s_fsp_n < 512) {
+            struct fsp_ent *e = &s_fsp[s_fsp_n++];
+            e->rph = rph; e->w = w; e->h = h; e->att = att; e->waves = waves; e->dwords = dwords; e->draws = 1;
+            snprintf(e->name, sizeof(e->name), "%.47s", fname);
+         }
+         s_fsp_tot++;
+         if ((s_fsp_tot % 1000u) == 0u) {
+            FILE *ff = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/gpu_prof_fs.tsv", "w");
+            if (ff) {
+               fprintf(ff, "rp_base_hash\twxh\tatt\tdraws\twaves\tdwords\tfs_name\n");
+               for (uint32_t k = 0; k < s_fsp_n; k++) {
+                  fprintf(ff, "%016" PRIx64 "\t%ux%u\t%u\t%" PRIu64 "\t%u\t%u\t%s\n",
+                          s_fsp[k].rph, s_fsp[k].w, s_fsp[k].h, s_fsp[k].att,
+                          s_fsp[k].draws, s_fsp[k].waves, s_fsp[k].dwords, s_fsp[k].name);
+               }
+               fclose(ff);
+            }
+         }
+         pthread_mutex_unlock(&s_fsp_mtx);
+      }
+   }
 
    rp->drawcall_bandwidth_per_sample_sum +=
       cmd->state.bandwidth.color_bandwidth_per_sample;
@@ -8922,6 +13021,18 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 
    if (dirty & TU_CMD_DIRTY_DESC_SETS)
       tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+
+   if ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) && pons_vb_fast_enabled()) {
+      struct tu_cs vb_cs;
+      cmd->state.vertex_buffers.size = 4 * cmd->state.max_vbs_bound;
+      cmd->state.vertex_buffers.iova =
+         tu_cs_draw_state(&cmd->sub_cs, &vb_cs, cmd->state.vertex_buffers.size).iova;
+      for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
+         tu_cs_emit_regs(&vb_cs,
+                         A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
+                         A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+      }
+   }
 
    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
                    MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
@@ -9346,6 +13457,1330 @@ tu6_emit_empty_vs_params(struct tu_cmd_buffer *cmd)
    cmd->state.last_vs_params.empty = true;
 }
 
+/* ==== PONS v122 C1: tonemap draw, orig + fused regions (secondary) ======= */
+template <chip CHIP>
+static void
+pons_c1_emit_draw(struct tu_cmd_buffer *cmd, uint32_t vertexCount,
+                  uint32_t instanceCount, uint32_t firstVertex,
+                  uint32_t firstInstance)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+   tu6_emit_vs_params(cmd, NULL, 0, firstVertex, firstInstance);
+   tu6_draw_common<CHIP>(cmd, cs, false, vertexCount);
+   tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
+   tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+   tu_cs_emit(cs, instanceCount);
+   tu_cs_emit(cs, vertexCount);
+   trace_end_draw(&cmd->rp_trace, cs);
+}
+
+/* PONS v126: where the tonemap FS reads the CAS output u0 */
+struct pons_c1_loc {
+   uint32_t set, binding, elem, desc;   /* desc = bindless descriptor index */
+};
+
+/* PONS v127: the image descriptor whose base address is va among the bound
+ * graphics sets (set S skipped): exactly one SAMPLED_IMAGE may hold it and
+ * no other image-type descriptor may alias it.  Shared by C1 (CAS output u0)
+ * and C2 (bloom RT). */
+template <chip CHIP>
+static const char *
+pons_fuse_find_sampled(struct tu_cmd_buffer *cmd, uint64_t va, unsigned S,
+                       struct pons_c1_loc *loc, const char *what)
+{
+   static __thread char s_m[160];
+   if (!va) {
+      snprintf(s_m, sizeof(s_m), "%s iova is 0", what);
+      return s_m;
+   }
+   struct tu_descriptor_state *ds =
+      &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   unsigned hits = 0, other = 0, scanned = 0;
+   for (unsigned s = 0; s < ds->max_sets_bound && s < MAX_SETS; s++) {
+      const struct tu_descriptor_set *set = ds->sets[s];
+      if (s == S || !set || !set->layout || !set->mapped_ptr)
+         continue;
+      const struct tu_descriptor_set_layout *L = set->layout;
+      for (uint32_t b = 0; b < L->binding_count; b++) {
+         const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+         const bool sampled = B->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+         if (!sampled && B->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             B->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+             B->type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+            continue;
+         for (uint32_t e = 0; e < B->array_size; e++) {
+            const uint32_t off = B->offset + e * B->size;
+            if (off % desc_bytes || off + desc_bytes > set->size)
+               break;
+            if (++scanned > 4096) {
+               snprintf(s_m, sizeof(s_m), "too many image descriptors bound to scan for %s",
+                        what);
+               return s_m;
+            }
+            if (tu_desc_get_addr<CHIP>(set->mapped_ptr + off / 4) != va)
+               continue;
+            if (!sampled) {
+               other++;
+            } else if (hits++ == 0) {
+               loc->set = s;
+               loc->binding = b;
+               loc->elem = e;
+               loc->desc = off / desc_bytes;
+            }
+         }
+      }
+   }
+   if (hits == 1 && !other)
+      return NULL;
+   snprintf(s_m, sizeof(s_m), "%s in %u sampled-image + %u other image descriptors, "
+            "expected 1 + 0 (sets bound=%u, %u descriptors scanned)",
+            what, hits, other, ds->max_sets_bound, scanned);
+   return s_m;
+}
+
+template <chip CHIP>
+static const char *
+pons_c1_check_draw(struct tu_cmd_buffer *cmd, uint64_t u0, uint32_t W, uint32_t H,
+                   unsigned S, struct pons_c1_loc *loc)
+{
+   const struct vk_dynamic_graphics_state *dy = &cmd->vk.dynamic_graphics_state;
+   const struct vk_render_pass_state *rp = &cmd->state.vk_rp;
+   if (rp->color_attachment_count != 1 ||
+       rp->color_attachment_formats[0] != VK_FORMAT_R8G8B8A8_UNORM ||
+       rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
+       rp->stencil_attachment_format != VK_FORMAT_UNDEFINED)
+      return "tonemap RT layout is not 1 x RGBA8_UNORM";
+   if (dy->vp.viewport_count < 1 || dy->vp.scissor_count < 1)
+      return "no viewport/scissor";
+   const VkViewport &v = dy->vp.viewports[0];
+   const float fw = (float) W, fh = (float) H;
+   if (v.x != 0.0f || v.width != fw ||
+       !((v.y == 0.0f && v.height == fh) || (v.y == fh && v.height == -fh)))
+      return "viewport is not full-screen";
+   const VkRect2D &sc = dy->vp.scissors[0];
+   if (sc.offset.x || sc.offset.y || sc.extent.width < W || sc.extent.height < H)
+      return "scissor is not full-screen";
+   /* PONS v122e: blend / write mask / a2c are not checked: the fused draw
+    * reuses the exact same fixed-function state and only swaps the FS, whose
+    * outputs are bit-identical (G2), so the RB result is identical too.
+    * (dynamic cb state reads write_mask=0 for some DXVK pipelines.) */
+   if (dy->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT)
+      return "MSAA";
+   /* PONS v126: find the armed u0 among the bound image descriptors instead
+    * of assuming set 1 / binding 2 (DXVK's merged layout and its GPL
+    * independent-sets layout bind the tonemap's resources differently).
+    * Exactly one sampled-image descriptor must hold u0 (same base iova parse
+    * as before) and no other image descriptor may alias it.
+    * PONS v127: the scan is pons_fuse_find_sampled, shared with C2. */
+   return pons_fuse_find_sampled<CHIP>(cmd, u0, S, loc, "u0");
+}
+
+#define PONS_C1_GFX_DIRTY                                                     \
+   (TU_CMD_DIRTY_DRAW_STATE | TU_CMD_DIRTY_DESC_SETS |                       \
+    TU_CMD_DIRTY_SHADER_CONSTS | TU_CMD_DIRTY_VS_PARAMS |                    \
+    TU_CMD_DIRTY_PROGRAM | TU_CMD_DIRTY_LRZ | TU_CMD_DIRTY_FS |              \
+    TU_CMD_DIRTY_RAST)
+
+/* PONS v127: predicated draw regions, shared by C1 and C2.  The original
+ * draw under predicate bit pred: */
+template <chip CHIP>
+static void
+pons_fuse_emit_orig_region(struct tu_cmd_buffer *cmd, unsigned pred,
+                           uint32_t vertexCount, uint32_t instanceCount,
+                           uint32_t firstVertex, uint32_t firstInstance)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(pred));
+   pons_c1_emit_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
+                           firstInstance);
+   tu_cond_exec_end(cs);
+}
+
+/* ... and a fused draw: FS swapped for `fused` (program state fprog),
+ * bindless slots slot[0..n) bound to iova[0..n) (PONS v127c: C2 binds one
+ * slot per producer descriptor set; the slots are above every bound set),
+ * everything re-emitted (an earlier region may have been skipped); then
+ * back to the original state, which later draws re-emit. */
+template <chip CHIP>
+static void
+pons_fuse_emit_fused_region_n(struct tu_cmd_buffer *cmd, unsigned pred,
+                              const struct tu_program_state *fprog,
+                              struct tu_shader *fused, unsigned n,
+                              const unsigned *slot, const uint64_t *iova,
+                              uint32_t vertexCount, uint32_t instanceCount,
+                              uint32_t firstVertex, uint32_t firstInstance)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+   struct tu_descriptor_state *ds =
+      &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   const struct tu_program_state *oprog = cmd->state.program;
+   struct tu_shader *ofs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   uint64_t oiova[MAX_SETS];
+   const uint32_t omax = ds->max_sets_bound;
+   uint32_t top = 0;
+   assert(n >= 1 && n <= MAX_SETS);
+   cmd->state.program = fprog;
+   cmd->state.shaders[MESA_SHADER_FRAGMENT] = fused;
+   for (unsigned i = 0; i < n; i++) {
+      oiova[i] = ds->set_iova[slot[i]];
+      ds->set_iova[slot[i]] = iova[i];
+      top = MAX2(top, slot[i] + 1);
+   }
+   ds->max_sets_bound = top;
+   /* PONS v129b: these slots hold the producer's sets by raw iova (ds->sets[]
+    * is not theirs): the reader scans (pons_fuse_sets_touch) skip them */
+   const uint32_t oraw = cmd->pons_c2.fuse_raw;
+   for (unsigned i = 0; i < n; i++)
+      cmd->pons_c2.fuse_raw |= 1u << slot[i];
+   cmd->state.dirty |= PONS_C1_GFX_DIRTY;
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(pred));
+   pons_c1_emit_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
+                           firstInstance);
+   tu_cond_exec_end(cs);
+   cmd->state.program = oprog;
+   cmd->state.shaders[MESA_SHADER_FRAGMENT] = ofs;
+   for (unsigned i = n; i-- > 0;)
+      ds->set_iova[slot[i]] = oiova[i];
+   ds->max_sets_bound = omax;
+   cmd->pons_c2.fuse_raw = oraw;   /* PONS v129b */
+   cmd->state.dirty |= PONS_C1_GFX_DIRTY;
+}
+
+/* the single-slot form (C1: the CAS set at bindless set S), same commands */
+template <chip CHIP>
+static void
+pons_fuse_emit_fused_region(struct tu_cmd_buffer *cmd, unsigned pred,
+                            const struct tu_program_state *fprog,
+                            struct tu_shader *fused, unsigned S, uint64_t set_iova,
+                            uint32_t vertexCount, uint32_t instanceCount,
+                            uint32_t firstVertex, uint32_t firstInstance)
+{
+   pons_fuse_emit_fused_region_n<CHIP>(cmd, pred, fprog, fused, 1, &S, &set_iova,
+                                       vertexCount, instanceCount, firstVertex,
+                                       firstInstance);
+}
+
+template <chip CHIP>
+static bool
+pons_c1_try_draw(struct tu_cmd_buffer *cmd, uint32_t vertexCount,
+                 uint32_t instanceCount, uint32_t firstVertex,
+                 uint32_t firstInstance)
+{
+   struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   if (!fs || !__atomic_load_n(&fs->pons_c1, __ATOMIC_ACQUIRE))
+      return false;   /* not the tonemap FS (or C1 data missing) */
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_pred_bit)
+      return false;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ||
+       cmd->state.rp.drawcall_count != 0 || cmd->pons_c1.has_variant) {
+      if (pons_c1_log_on())
+         fprintf(stderr, "[TU_FUSE_CAS] tonemap draw: plain (not the first draw "
+                 "of a render-pass secondary)\n");
+      return false;
+   }
+   const char *why = NULL;
+   uint64_t seq = 0, set_iova = 0, u0 = 0;
+   uint32_t W = 0, H = 0;
+   {
+      std::lock_guard<std::mutex> g(s_c1a.mtx);
+      if (!s_c1a.valid)
+         why = "no armed CAS dispatch";
+      else if (s_c1a.claimed)
+         why = "armed CAS dispatch already claimed";
+      else {
+         seq = s_c1a.seq;
+         set_iova = s_c1a.set_iova;
+         u0 = s_c1a.u0_va;
+         W = s_c1a.W;
+         H = s_c1a.H;
+      }
+   }
+   const unsigned S = pons_c1_set_idx(cmd->device);
+   struct tu_descriptor_state *ds =
+      &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   /* PONS v126: S must be free whichever DXVK layout this pipeline uses
+    * (merged, or GPL independent sets with more sets): nothing bound at or
+    * above S and no bound graphics shader using set S */
+   if (!why && (ds->max_sets_bound > S || ds->sets[S]))
+      why = "bindless set S is used by the pipeline";
+   for (unsigned st = MESA_SHADER_VERTEX; !why && st <= MESA_SHADER_FRAGMENT; st++) {
+      const struct tu_shader *sh = cmd->state.shaders[st];
+      if (sh && (sh->active_desc_sets & (1u << S)))
+         why = "bindless set S is used by a bound shader";
+   }
+   struct pons_c1_loc loc = {};
+   if (!why)
+      why = pons_c1_check_draw<CHIP>(cmd, u0, W, H, S, &loc);
+   /* aggressive mode leaves u0 unwritten: only the FS may use u0's set */
+   for (unsigned st = MESA_SHADER_VERTEX; !why && st < MESA_SHADER_FRAGMENT; st++) {
+      const struct tu_shader *sh = cmd->state.shaders[st];
+      if (sh && (sh->active_desc_sets & (1u << loc.set)))
+         why = "another graphics stage uses the set holding u0";
+   }
+   unsigned lay_nsets = 0;
+   const char *lay = pons_c1_fs_layout(fs, &lay_nsets);
+   const int variant = pons_c1_variant_wanted();
+   struct tu_shader *fused = NULL;
+   const struct tu_program_state *fprog = NULL;
+   if (!why)
+      fprog = pons_c1_fused_program(cmd->device, fs, variant, loc.set, loc.desc,
+                                    cmd->state.shaders, &fused, &why);
+   if (!why) {
+      std::lock_guard<std::mutex> g(s_c1a.mtx);
+      if (s_c1a.valid && s_c1a.seq == seq && !s_c1a.claimed)
+         s_c1a.claimed = true;
+      else
+         why = "lost the claim";
+   }
+   if (why) {
+      if (pons_c1_log_on())
+         fprintf(stderr, "[TU_FUSE_CAS] tonemap draw: plain (%s) [layout %s nsets=%u, "
+                 "sets bound=%u]\n", why, lay, lay_nsets, ds->max_sets_bound);
+      return false;
+   }
+
+   const uint32_t omax = ds->max_sets_bound;
+   /* pending flushes must not depend on which region runs */
+   tu_emit_cache_flush_renderpass<CHIP>(cmd);
+
+   /* 1) original draw */
+   pons_fuse_emit_orig_region<CHIP>(cmd, PONS_C1_PRED_ORIG, vertexCount,
+                                    instanceCount, firstVertex, firstInstance);
+
+   /* 2) fused draw: FS variant, its program state, CAS set at bindless set S,
+    *    everything re-emitted (the first region may have been skipped);
+    * 3) then back to the original state, later draws re-emit everything
+    * (PONS v127: pons_fuse_emit_fused_region, shared with C2) */
+   pons_fuse_emit_fused_region<CHIP>(cmd, PONS_C1_PRED_FUSED, fprog, fused, S,
+                                     set_iova, vertexCount, instanceCount,
+                                     firstVertex, firstInstance);
+
+   /* predicate bits are set by the primary right before this secondary; keep
+    * it to a single sysmem pass (no binning/BV replay of the regions) */
+   cmd->state.rp.disable_gmem = true;
+   cmd->state.rp.force_render_mode_reason = "PONS C1 fused tonemap";
+   cmd->pons_c1.has_variant = true;
+   cmd->pons_c1.variant = (uint8_t) variant;
+   cmd->pons_c1.claim_seq = seq;
+   cmd->pons_c1.tex_set = (uint8_t) loc.set;
+   cmd->pons_c1.tex_desc = (uint16_t) loc.desc;
+   cmd->pons_c1.lay_indep = lay[0] == 'i';
+   if (pons_c1_log_on())
+      fprintf(stderr, "[TU_FUSE_CAS] tonemap draw: orig+fused v%d regions for cas#%llu "
+              "(u0 = set %u binding %u [%u] desc %u, layout %s nsets=%u, sets bound=%u, "
+              "S=%u)\n", variant, (unsigned long long) seq, loc.set, loc.binding,
+              loc.elem, loc.desc, lay, lay_nsets, omax, S);
+   return true;
+}
+/* ==== end PONS v122 C1 (draw) ============================================= */
+
+/* ==== PONS v127 C2: producer region / consumer regions (secondaries) ====== */
+/* 1 x B10G11R11 RT, no depth/stencil, full-screen viewport (W x H when
+ * given, otherwise taken from the viewport), covering scissor, 1x. */
+template <chip CHIP>
+static const char *
+pons_c2_check_rt_vp(struct tu_cmd_buffer *cmd, uint32_t W, uint32_t H,
+                    uint32_t *w_out, uint32_t *h_out)
+{
+   const struct vk_dynamic_graphics_state *dy = &cmd->vk.dynamic_graphics_state;
+   const struct vk_render_pass_state *rp = &cmd->state.vk_rp;
+   if (rp->color_attachment_count != 1 ||
+       rp->color_attachment_formats[0] != VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+       rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
+       rp->stencil_attachment_format != VK_FORMAT_UNDEFINED)
+      return "RT layout is not 1 x B10G11R11";
+   if (dy->vp.viewport_count < 1 || dy->vp.scissor_count < 1)
+      return "no viewport/scissor";
+   const VkViewport &v = dy->vp.viewports[0];
+   const float fw = W ? (float) W : v.width;
+   const float fh = H ? (float) H : (v.height < 0.0f ? -v.height : v.height);
+   if (!(fw >= 1.0f && fh >= 1.0f && fw <= 16384.0f && fh <= 16384.0f) ||
+       fw != (float) (uint32_t) fw || fh != (float) (uint32_t) fh)
+      return "viewport size";
+   if (v.x != 0.0f || v.width != fw ||
+       !((v.y == 0.0f && v.height == fh) || (v.y == fh && v.height == -fh)))
+      return "viewport is not full-screen";
+   const VkRect2D &sc = dy->vp.scissors[0];
+   if (sc.offset.x || sc.offset.y || sc.extent.width < (uint32_t) fw ||
+       sc.extent.height < (uint32_t) fh)
+      return "scissor is not full-screen";
+   if (dy->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT)
+      return "MSAA";
+   *w_out = (uint32_t) fw;
+   *h_out = (uint32_t) fh;
+   return NULL;
+}
+
+/* PONS v129 C2h: the colour-output state the hardware gets for attachment 0
+ * of the next draw.  A static blend state is compiled into the bound
+ * pipeline's TU_DYNAMIC_STATE_BLEND draw state and Turnip keeps it out of
+ * cmd->vk.dynamic_graphics_state (which then reads e.g. write_mask=0 for
+ * DXVK pipelines): its values come from tu_pipeline::pons_blend, recorded at
+ * pipeline creation.  Otherwise the values are the dynamic state that
+ * tu_emit_draw_state emits.  Returns NULL and fills *b, or why the state is
+ * unknown. */
+struct pons_fuse_blend {
+   bool logic_op_enable, blend_enable0, alpha_to_coverage;
+   uint32_t attachment_count, color_write_enables, write_mask0;
+   const char *src;
+};
+
+static const char *
+pons_fuse_get_blend(const struct tu_cmd_buffer *cmd, struct pons_fuse_blend *b)
+{
+   if (cmd->state.pipeline_draw_states & (1u << TU_DYNAMIC_STATE_BLEND)) {
+      const struct tu_pipeline *p = cmd->pons_gfx_pipeline;
+      if (!p || cmd->state.program != &p->program)
+         return "blend state unknown (static, the bound pipeline is not known)";
+      if (!p->pons_blend.valid)
+         return "blend state unknown (static, not recorded for the bound pipeline)";
+      b->logic_op_enable = p->pons_blend.logic_op_enable;
+      b->blend_enable0 = p->pons_blend.blend_enable0;
+      b->alpha_to_coverage = p->pons_blend.alpha_to_coverage;
+      b->attachment_count = p->pons_blend.attachment_count;
+      b->color_write_enables = p->pons_blend.color_write_enables;
+      b->write_mask0 = p->pons_blend.write_mask0;
+      b->src = "pipeline";
+      return NULL;
+   }
+   const struct vk_dynamic_graphics_state *dy = &cmd->vk.dynamic_graphics_state;
+   b->logic_op_enable = dy->cb.logic_op_enable;
+   b->attachment_count = dy->cb.attachment_count;
+   b->color_write_enables = dy->cb.color_write_enables;
+   b->blend_enable0 = dy->cb.attachment_count > 0 && dy->cb.attachments[0].blend_enable;
+   b->write_mask0 = dy->cb.attachment_count > 0 ? dy->cb.attachments[0].write_mask : 0;
+   b->alpha_to_coverage = dy->ms.alpha_to_coverage_enable;
+   b->src = "dynamic";
+   return NULL;
+}
+
+/* PONS v129 C2h: the FS colour output reaches attachment 0 unchanged: no
+ * blending, rgb write mask 0x7, colour write enabled, no logic op, no alpha
+ * to coverage.  *src (optional): where the state was read. */
+static const char *
+pons_fuse_check_plain_rgb(const struct tu_cmd_buffer *cmd, const char **src)
+{
+   static __thread char s_m[200];
+   struct pons_fuse_blend b = {};
+   const char *why = pons_fuse_get_blend(cmd, &b);
+   if (why)
+      return why;
+   if (src)
+      *src = b.src;
+   if (b.attachment_count >= 1 && !b.logic_op_enable && (b.color_write_enables & 1u) &&
+       !b.blend_enable0 && (b.write_mask0 & 7u) == 7u && !b.alpha_to_coverage)
+      return NULL;
+   snprintf(s_m, sizeof(s_m), "blend / write mask is not a plain rgb write (%s state: "
+            "attachments=%u logic_op=%u colour_write_enables=0x%x blend0=%u write_mask0=0x%x "
+            "a2c=%u)", b.src, b.attachment_count, (unsigned) b.logic_op_enable,
+            b.color_write_enables, (unsigned) b.blend_enable0, b.write_mask0,
+            (unsigned) b.alpha_to_coverage);
+   return s_m;
+}
+
+/* PONS v127c: identity of the bound VS, binary hash + output slots (FNV-1a).
+ * A linked pipeline (DXVK's merged layout) compiles its own VS, and
+ * nir_opt_varyings_bulk may move / compact / rewrite the varyings: the
+ * producer's and the consumer's FS inputs at the same slot are the same
+ * value only when both pipelines run the same VS. */
+static uint64_t
+pons_c2_vs_fp(const struct tu_cmd_buffer *cmd)
+{
+   const struct tu_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+   const struct ir3_shader_variant *v = vs ? vs->variant : NULL;
+   if (!v)
+      return 0;
+   uint64_t h = 0xcbf29ce484222325ull;
+   const uint8_t *p = (const uint8_t *) v->blake3_str;
+   for (size_t i = 0; i < sizeof(v->blake3_str) && p[i]; i++)
+      h = (h ^ p[i]) * 0x100000001b3ull;
+   const unsigned n = MIN2(v->outputs_count, (unsigned) ARRAY_SIZE(v->outputs));
+   h = (h ^ n) * 0x100000001b3ull;
+   for (unsigned i = 0; i < n; i++) {
+      const struct ir3_shader_output *o = &v->outputs[i];
+      const uint8_t f[5] = { o->slot, o->regid, o->view, o->aliased_components,
+                             (uint8_t) (o->half ? 1 : 0) };
+      for (unsigned j = 0; j < 5; j++)
+         h = (h ^ f[j]) * 0x100000001b3ull;
+   }
+   return h | 1;
+}
+
+/* PONS v127d: what the bound FS variant (the producer's real compile, GPL
+ * library or linked pipeline) hands to the RB for DATA0 -- half (f16) or
+ * full (fp32) registers -- its size and blake3, for the log */
+static const char *
+pons_c2_variant_out_str(const struct tu_cmd_buffer *cmd, char *buf, size_t n)
+{
+   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   const struct ir3_shader_variant *v = fs ? fs->variant : NULL;
+   if (!v) {
+      snprintf(buf, n, "no variant");
+      return buf;
+   }
+   int half = -1;
+   const unsigned no = MIN2(v->outputs_count, (unsigned) ARRAY_SIZE(v->outputs));
+   for (unsigned i = 0; i < no; i++) {
+      if (v->outputs[i].slot == FRAG_RESULT_DATA0)
+         half = v->outputs[i].half ? 1 : 0;
+   }
+   snprintf(buf, n, "DATA0 %s, instrs=%u, blake3 %.12s",
+            half < 0 ? "not written" : half ? "half regs (f16)" : "full regs (fp32)",
+            v->info.instrs_count, v->blake3_str);
+   return buf;
+}
+
+/* producer (6b5fcec3): the draw under PONS_C2_PRED_PROD.  PONS v127c: the
+ * iova of every descriptor set its FS reads is kept (DXVK's merged layout:
+ * views + samplers in set 0, UBOs in set 1; GPL independent sets: set 1). */
+template <chip CHIP>
+static bool
+pons_c2_prod_draw(struct tu_cmd_buffer *cmd, uint64_t id, uint32_t pmask, bool indep,
+                  uint32_t vertexCount, uint32_t instanceCount,
+                  uint32_t firstVertex, uint32_t firstInstance)
+{
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   const unsigned usable = MIN2(cmd->device->physical_device->usable_sets, (unsigned) MAX_SETS);
+   uint32_t w = 0, h = 0;
+   const char *why = pons_c2_check_rt_vp<CHIP>(cmd, 0, 0, &w, &h);
+   /* PONS v129 C2h: the RB emulation in the fused FS is exact only if the
+    * producer's output reaches R71 unchanged (effective state: the bound
+    * pipeline's static blend state or the dynamic one) */
+   const char *bsrc = "?";
+   if (!why)
+      why = pons_fuse_check_plain_rgb(cmd, &bsrc);
+   if (!why && !pmask)
+      why = "producer FS reads no descriptor set";
+   if (!why && (pmask >> usable))
+      why = "producer FS reads a set beyond the usable ones (dynamic descriptors)";
+   for (unsigned s = 0; !why && s < MAX_SETS; s++) {
+      if ((pmask & (1u << s)) &&
+          (s >= ds->max_sets_bound || !ds->sets[s] || !ds->set_iova[s]))
+         why = "a producer set is not bound";
+   }
+   if (why) {
+      if (pons_c2_log_on())
+         fprintf(stderr, "[TU_FUSE_BLOOM] producer draw: plain (%s) [layout %s, reads sets "
+                 "0x%x, sets bound=%u]\n", why, indep ? "independent" : "merged",
+                 (unsigned) pmask, ds->max_sets_bound);
+      return false;
+   }
+   /* pending flushes must not depend on whether the region runs */
+   tu_emit_cache_flush_renderpass<CHIP>(cmd);
+   pons_fuse_emit_orig_region<CHIP>(cmd, PONS_C2_PRED_PROD, vertexCount, instanceCount,
+                                    firstVertex, firstInstance);
+   /* the predicate is set by the primary right before this secondary; keep
+    * it to a single sysmem pass (no binning/BV replay of the region) */
+   cmd->state.rp.disable_gmem = true;
+   cmd->state.rp.force_render_mode_reason = "PONS C2 bloom producer";
+   cmd->pons_c2.has_prod = true;
+   cmd->pons_c2.prod_w = w;
+   cmd->pons_c2.prod_h = h;
+   cmd->pons_c2.prod_mask = pmask;
+   cmd->pons_c2.prod_indep = indep;
+   cmd->pons_c2.prod_vs_fp = pons_c2_vs_fp(cmd);
+   for (unsigned s = 0; s < MAX_SETS; s++)
+      cmd->pons_c2.prod_set_iova[s] = (pmask & (1u << s)) ? ds->set_iova[s] : 0;
+   cmd->pons_c2.prod_id = id;
+   if (pons_c2_log_on()) {
+      char vo[96];
+      fprintf(stderr, "[TU_FUSE_BLOOM] producer draw: region for producer #%llu "
+              "(layout %s, sets 0x%x, sets bound=%u, %ux%u; variant: %s; blend: %s state, "
+              "plain rgb)\n",   /* PONS v129 C2h */
+              (unsigned long long) id, indep ? "independent" : "merged", (unsigned) pmask,
+              ds->max_sets_bound, w, h, pons_c2_variant_out_str(cmd, vo, sizeof(vo)), bsrc);
+   }
+   return true;
+}
+
+/* PONS v127c: a free bindless slot for every producer set, highest set
+ * first, from S down (a GPL-independent producer, set 1 only, keeps S; the
+ * merged one gets set 1 -> S, set 0 -> S - 1).  A slot is free when it is
+ * at or above max_sets_bound, nothing is bound there and no bound shader
+ * uses it; not enough free slots -> NULL map and the original path. */
+static const char *
+pons_c2_pick_slots(struct tu_cmd_buffer *cmd, uint32_t pmask, unsigned S, uint32_t *slots_out)
+{
+   static __thread char s_m[160];
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   uint32_t used = 0;
+   for (unsigned st = MESA_SHADER_VERTEX; st <= MESA_SHADER_FRAGMENT; st++) {
+      const struct tu_shader *sh = cmd->state.shaders[st];
+      if (sh)
+         used |= sh->active_desc_sets;
+   }
+   if (!pmask || (pmask >> MAX_SETS) || S >= MAX_SETS)
+      return "producer descriptor sets / S out of range";
+   uint32_t slots = ~0u;
+   int k = (int) S;
+   for (int s = MAX_SETS - 1; s >= 0; s--) {
+      if (!(pmask & (1u << s)))
+         continue;
+      while (k >= 0 && ((unsigned) k < ds->max_sets_bound || ds->sets[k] ||
+                        (used & (1u << k))))
+         k--;
+      if (k < 0) {
+         snprintf(s_m, sizeof(s_m), "not enough free bindless slots for producer sets 0x%x "
+                  "(S=%u, sets bound=%u, bound shaders use 0x%x)", (unsigned) pmask, S,
+                  ds->max_sets_bound, (unsigned) used);
+         return s_m;
+      }
+      slots = (slots & ~(0xfu << (4 * s))) | ((uint32_t) k << (4 * s));
+      k--;
+   }
+   *slots_out = slots;
+   return NULL;
+}
+
+/* ==== PONS v130 C2b: MB producer region / consumer MB regions ============= */
+/* MB#2 (fs.98748a8e): the draw under PONS_C2B_PRED_PROD; the iova of every
+ * set its FS reads and the base address of every image descriptor in them
+ * (its inputs, for the window check) are kept */
+template <chip CHIP>
+static bool
+pons_c2b_prod_draw(struct tu_cmd_buffer *cmd, uint64_t id, uint32_t pmask, bool indep,
+                   uint32_t vertexCount, uint32_t instanceCount,
+                   uint32_t firstVertex, uint32_t firstInstance)
+{
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   const unsigned usable = MIN2(cmd->device->physical_device->usable_sets, (unsigned) MAX_SETS);
+   uint32_t w = 0, h = 0;
+   const char *why = pons_c2_check_rt_vp<CHIP>(cmd, 0, 0, &w, &h);
+   /* plain rgb write and no alpha to coverage: the B10G11R11 emulation is
+    * exact and the splice may drop the A2C sample-mask store */
+   const char *bsrc = "?";
+   if (!why)
+      why = pons_fuse_check_plain_rgb(cmd, &bsrc);
+   if (!why && !pmask)
+      why = "MB FS reads no descriptor set";
+   if (!why && (pmask >> usable))
+      why = "MB FS reads a set beyond the usable ones (dynamic descriptors)";
+   for (unsigned s = 0; !why && s < MAX_SETS; s++) {
+      if ((pmask & (1u << s)) &&
+          (s >= ds->max_sets_bound || !ds->sets[s] || !ds->set_iova[s]))
+         why = "an MB set is not bound";
+   }
+   if (why) {
+      if (pons_c2b_log_on())
+         fprintf(stderr, "[TU_FUSE_MB] MB draw: plain (%s) [layout %s, reads sets 0x%x]\n", why,
+                 indep ? "independent" : "merged", (unsigned) pmask);
+      return false;
+   }
+   bool in_ok = true;
+   uint32_t nin = 0;
+   uint64_t in_va[16] = {};
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   for (unsigned s = 0; s < MAX_SETS && in_ok; s++) {
+      if (!(pmask & (1u << s)))
+         continue;
+      const struct tu_descriptor_set *set = ds->sets[s];
+      if (!set || !set->layout || !set->mapped_ptr) {
+         in_ok = false;
+         break;
+      }
+      const struct tu_descriptor_set_layout *L = set->layout;
+      for (uint32_t b = 0; b < L->binding_count && in_ok; b++) {
+         const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+         if (B->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+            in_ok = false;
+            break;
+         }
+         if (B->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+             B->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             B->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+             B->type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+            continue;
+         for (uint32_t e = 0; e < B->array_size && in_ok; e++) {
+            const uint32_t off = B->offset + e * B->size;
+            if (off % desc_bytes || off + desc_bytes > set->size)
+               break;
+            const uint64_t va = tu_desc_get_addr<CHIP>(set->mapped_ptr + off / 4);
+            if (!va)
+               continue;
+            bool dup = false;
+            for (uint32_t i = 0; i < nin; i++)
+               dup |= in_va[i] == va;
+            if (dup)
+               continue;
+            if (nin == ARRAY_SIZE(in_va))
+               in_ok = false;
+            else
+               in_va[nin++] = va;
+         }
+      }
+   }
+   tu_emit_cache_flush_renderpass<CHIP>(cmd);
+   pons_fuse_emit_orig_region<CHIP>(cmd, PONS_C2B_PRED_PROD, vertexCount, instanceCount,
+                                    firstVertex, firstInstance);
+   cmd->state.rp.disable_gmem = true;
+   cmd->state.rp.force_render_mode_reason = "PONS C2b MB#2 producer";
+   cmd->pons_c2b.has_prod = true;
+   cmd->pons_c2b.prod_w = w;
+   cmd->pons_c2b.prod_h = h;
+   cmd->pons_c2b.prod_mask = pmask;
+   cmd->pons_c2b.prod_indep = indep;
+   cmd->pons_c2b.prod_vs_fp = pons_c2_vs_fp(cmd);
+   for (unsigned s = 0; s < MAX_SETS; s++)
+      cmd->pons_c2b.prod_set_iova[s] = (pmask & (1u << s)) ? ds->set_iova[s] : 0;
+   cmd->pons_c2b.prod_id = id;
+   cmd->pons_c2b.in_ok = in_ok;
+   cmd->pons_c2b.snin = nin;
+   memcpy(cmd->pons_c2b.sin_va, in_va, sizeof(in_va));
+   if (pons_c2b_log_on()) {
+      char vo[96];
+      fprintf(stderr, "[TU_FUSE_MB] MB draw: region for MB producer #%llu (layout %s, sets 0x%x, "
+              "%ux%u, %u input images%s; variant: %s; blend: %s state, plain rgb)\n",
+              (unsigned long long) id, indep ? "independent" : "merged", (unsigned) pmask, w, h,
+              nin, in_ok ? "" : " (INCOMPLETE)", pons_c2_variant_out_str(cmd, vo, sizeof(vo)),
+              bsrc);
+   }
+   return true;
+}
+
+struct pons_c2b_cons {
+   uint64_t seq, set_iova[MAX_SETS];
+   uint32_t mask, slots;
+   struct pons_c1_loc loc;
+   struct tu_shader *f, *pf;
+   const struct tu_program_state *fp, *pp;
+};
+
+/* consumer draw, C2's claim held: the armed MB producer, its RT among the
+ * bound sets, MB slots below the bloom ones, the fused+MB program(s), the
+ * MB claim.  NULL = MB regions go in. */
+template <chip CHIP>
+static const char *
+pons_c2b_cons_prepare(struct tu_cmd_buffer *cmd, struct tu_shader *fs, bool indep,
+                      uint64_t prod_id, const struct pons_c1_loc *bloc, uint32_t bslots,
+                      uint32_t W, uint32_t H, unsigned S, struct pons_c2b_cons *o)
+{
+   uint64_t rt = 0, mb_id = 0, mvs = 0;
+   uint32_t mw = 0, mh = 0;
+   bool mindep = false;
+   {
+      std::lock_guard<std::mutex> g(s_c2b.mtx);
+      if (!s_c2b.valid)
+         return "no armed MB producer";
+      if (s_c2b.claimed)
+         return "armed MB producer already claimed";
+      o->seq = s_c2b.seq;
+      memcpy(o->set_iova, s_c2b.set_iova, sizeof(o->set_iova));
+      o->mask = s_c2b.prod_mask;
+      mindep = s_c2b.prod_indep;
+      mvs = s_c2b.prod_vs_fp;
+      rt = s_c2b.rt_va;
+      mb_id = s_c2b.prod_id;
+      mw = s_c2b.W;
+      mh = s_c2b.H;
+   }
+   if (mw != W || mh != H)
+      return "MB extent != bloom / consumer extent";
+   if (!indep || !mindep) {
+      const uint64_t cvs = pons_c2_vs_fp(cmd);
+      if (!mvs || cvs != mvs)
+         return "MB and consumer VS differ (linked-pipeline varyings)";
+   }
+   unsigned lo = MAX_SETS;
+   for (unsigned s = 0; s < 8; s++) {
+      const unsigned k = pons_c2_slot(bslots, s);
+      if (k != PONS_C2_NO_SLOT && k < lo)
+         lo = k;
+   }
+   if (lo == 0 || lo >= MAX_SETS)
+      return "no bindless slot below the bloom slots";
+   const char *why = pons_c2_pick_slots(cmd, o->mask, lo - 1, &o->slots);
+   if (why)
+      return why;
+   why = pons_fuse_find_sampled<CHIP>(cmd, rt, S, &o->loc, "MB RT");
+   if (why)
+      return why;
+   if (o->loc.set == bloc->set && o->loc.desc == bloc->desc)
+      return "MB RT is the bloom RT";
+   o->fp = pons_c2b_fused_program(cmd->device, fs, prod_id, bloc->set, bloc->desc, bslots,
+                                  mb_id, o->loc.set, o->loc.desc, o->slots, false,
+                                  cmd->state.shaders, &o->f, &why);
+   if (!o->fp)
+      return why ? why : "fused+MB program not built";
+   if (pons_c2b_probe_on()) {
+      const char *pwhy = NULL;
+      o->pp = pons_c2b_fused_program(cmd->device, fs, prod_id, bloc->set, bloc->desc, bslots,
+                                     mb_id, o->loc.set, o->loc.desc, o->slots, true,
+                                     cmd->state.shaders, &o->pf, &pwhy);
+      if (!o->pp)
+         fprintf(stderr, "[TU_FUSE_MB] consumer draw: no MB probe region (%s)\n",
+                 pwhy ? pwhy : "?");
+   }
+   {
+      std::lock_guard<std::mutex> g(s_c2b.mtx);
+      if (s_c2b.valid && s_c2b.seq == o->seq && !s_c2b.claimed)
+         s_c2b.claimed = true;
+      else
+         return "lost the MB claim";
+   }
+   return NULL;
+}
+/* ==== end PONS v130 C2b (draw) ============================================ */
+
+/* consumer (fadeed33): ORIG + FUSED (+ PROBE) regions */
+template <chip CHIP>
+static bool
+pons_c2_cons_draw(struct tu_cmd_buffer *cmd, struct tu_shader *fs, bool indep,
+                  uint32_t vertexCount, uint32_t instanceCount,
+                  uint32_t firstVertex, uint32_t firstInstance)
+{
+   const char *why = NULL;
+   uint64_t seq = 0, set_iova[MAX_SETS] = {}, rt = 0, prod_id = 0, pvs = 0;
+   uint32_t W = 0, H = 0, pmask = 0;
+   bool pindep = false;
+   uint64_t wseq = 0, wlo = 0, whi = 0;   /* PONS v129 C2h: the watched producer RT */
+   uint64_t wlo2 = 0, whi2 = 0;           /* PONS v130 C2b: the watched MB#2 RT */
+   {
+      std::lock_guard<std::mutex> g(s_c2a.mtx);
+      wseq = s_c2a.watch_seq;
+      wlo = s_c2a.watch_lo;
+      whi = s_c2a.watch_hi;
+      wlo2 = s_c2a.watch_lo2;
+      whi2 = s_c2a.watch_hi2;
+      if (!s_c2a.valid)
+         why = "no armed producer";
+      else if (s_c2a.claimed)
+         why = "armed producer already claimed";
+      else {
+         seq = s_c2a.seq;
+         memcpy(set_iova, s_c2a.set_iova, sizeof(set_iova));
+         pmask = s_c2a.prod_mask;
+         pindep = s_c2a.prod_indep;
+         pvs = s_c2a.prod_vs_fp;
+         rt = s_c2a.rt_va;
+         prod_id = s_c2a.prod_id;
+         W = s_c2a.W;
+         H = s_c2a.H;
+      }
+   }
+   const unsigned S = pons_c2_set_idx(cmd->device);
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   /* PONS v127c: one free bindless slot per producer set (was: set S) */
+   uint32_t slots = ~0u;
+   if (!why)
+      why = pons_c2_pick_slots(cmd, pmask, S, &slots);
+   /* PONS v127c: with a linked (merged-layout) pipeline on either side the
+    * varyings are the same only with the same VS (pons_c2_vs_fp); GPL
+    * independent libraries share the VS and keep v127's behaviour */
+   if (!why && (!indep || !pindep)) {
+      const uint64_t cvs = pons_c2_vs_fp(cmd);
+      if (!pvs || cvs != pvs) {
+         static __thread char s_vs[128];
+         snprintf(s_vs, sizeof(s_vs), "producer and consumer VS differ (linked-pipeline "
+                  "varyings; VS 0x%llx vs 0x%llx)", (unsigned long long) pvs,
+                  (unsigned long long) cvs);
+         why = s_vs;
+      }
+   }
+   uint32_t w = 0, h = 0;
+   if (!why)
+      why = pons_c2_check_rt_vp<CHIP>(cmd, W, H, &w, &h);
+   struct pons_c1_loc loc = {};
+   if (!why)
+      why = pons_fuse_find_sampled<CHIP>(cmd, rt, S, &loc, "bloom RT");
+   struct tu_shader *fused = NULL, *pfs = NULL;
+   const struct tu_program_state *fprog = NULL, *pprog = NULL;
+   if (!why)
+      fprog = pons_c2_fused_program(cmd->device, fs, prod_id, loc.set, loc.desc, slots,
+                                    false, cmd->state.shaders, &fused, &why);
+   if (!why && pons_c2_probe_on()) {
+      const char *pwhy = NULL;
+      pprog = pons_c2_fused_program(cmd->device, fs, prod_id, loc.set, loc.desc, slots,
+                                    true, cmd->state.shaders, &pfs, &pwhy);
+      if (!pprog && pons_c2_log_on())
+         fprintf(stderr, "[TU_FUSE_BLOOM] consumer draw: no probe region (%s)\n",
+                 pwhy ? pwhy : "?");
+   }
+   if (!why) {
+      std::lock_guard<std::mutex> g(s_c2a.mtx);
+      if (s_c2a.valid && s_c2a.seq == seq && !s_c2a.claimed)
+         s_c2a.claimed = true;
+      else
+         why = "lost the claim";
+   }
+   if (why) {
+      /* PONS v129 C2h: the plain draw samples what is bound; if that is the
+       * watched producer RT (e.g. another consumer holds the claim), the
+       * primary must not keep that producer skipped (pons_c2h_on_exec) */
+      struct pons_touch_hit ph = {};   /* PONS v129b: + where */
+      if (wseq && pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wlo, whi, 0,
+                                             NULL, &ph)) {
+         cmd->pons_c2.plain_seq = wseq;
+         cmd->pons_c2.plain_claimed = !strcmp(why, "armed producer already claimed");
+         if (!cmd->pons_c2.sk_hit.kind) {
+            pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &ph);
+            cmd->pons_c2.sk_hit = ph;
+         }
+      }
+      if (wseq && whi2 && pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wlo2,
+                                                     whi2, 0, NULL, NULL))
+         cmd->pons_c2b.plain_seq = wseq;   /* PONS v130 C2b */
+      if (pons_c2_log_on())
+         fprintf(stderr, "[TU_FUSE_BLOOM] consumer draw: plain (%s) [layout %s, sets bound=%u, "
+                 "producer sets 0x%x]\n", why, indep ? "independent" : "merged",
+                 ds->max_sets_bound, (unsigned) pmask);
+      return false;
+   }
+
+   /* PONS v130 C2b: + MB#2 (C2 holds its claim; MB failing keeps C2 as is) */
+   struct pons_c2b_cons mc = {};
+   const char *mwhy = pons_c2b_mode() ?
+      pons_c2b_cons_prepare<CHIP>(cmd, fs, indep, prod_id, &loc, slots, W, H, S, &mc) :
+      "TU_FUSE_MB off";
+   if (mwhy && pons_c2b_mode() && (pons_c2b_log_on() || pons_c2_log_on()))
+      fprintf(stderr, "[TU_FUSE_MB] consumer draw: no MB regions (%s)\n", mwhy);
+
+   /* PONS v127c: producer set s -> bindless slot pons_c2_slot(slots, s) */
+   unsigned nsl = 0, sl[MAX_SETS];
+   uint64_t si[MAX_SETS];
+   for (unsigned s = 0; s < MAX_SETS; s++) {
+      if (pmask & (1u << s)) {
+         sl[nsl] = pons_c2_slot(slots, s);
+         si[nsl] = set_iova[s];
+         nsl++;
+      }
+   }
+   /* pending flushes must not depend on which region runs */
+   tu_emit_cache_flush_renderpass<CHIP>(cmd);
+   pons_fuse_emit_orig_region<CHIP>(cmd, PONS_C2_PRED_ORIG, vertexCount, instanceCount,
+                                    firstVertex, firstInstance);
+   pons_fuse_emit_fused_region_n<CHIP>(cmd, PONS_C2_PRED_FUSED, fprog, fused, nsl, sl, si,
+                                       vertexCount, instanceCount, firstVertex,
+                                       firstInstance);
+   if (pprog)
+      pons_fuse_emit_fused_region_n<CHIP>(cmd, PONS_C2_PRED_PROBE, pprog, pfs, nsl, sl, si,
+                                          vertexCount, instanceCount, firstVertex,
+                                          firstInstance);
+   if (!mwhy) {   /* PONS v130 C2b: bloom + MB sets, all bound by raw iova (fuse_raw) */
+      unsigned msl[MAX_SETS], mn = 0;
+      uint64_t msi[MAX_SETS];
+      for (unsigned i = 0; i < nsl && mn < MAX_SETS; i++) {
+         msl[mn] = sl[i];
+         msi[mn++] = si[i];
+      }
+      for (unsigned s = 0; s < MAX_SETS && mn < MAX_SETS; s++) {
+         if (mc.mask & (1u << s)) {
+            msl[mn] = pons_c2_slot(mc.slots, s);
+            msi[mn++] = mc.set_iova[s];
+         }
+      }
+      pons_fuse_emit_fused_region_n<CHIP>(cmd, PONS_C2B_PRED_FUSED, mc.fp, mc.f, mn, msl, msi,
+                                          vertexCount, instanceCount, firstVertex,
+                                          firstInstance);
+      if (mc.pp)
+         pons_fuse_emit_fused_region_n<CHIP>(cmd, PONS_C2B_PRED_PROBE, mc.pp, mc.pf, mn, msl,
+                                             msi, vertexCount, instanceCount, firstVertex,
+                                             firstInstance);
+      cmd->pons_c2b.cons_mb = true;
+      cmd->pons_c2b.mb_probe = mc.pp != NULL;
+      cmd->pons_c2b.claim_seq = mc.seq;
+      cmd->pons_c2b.mb_set = (uint8_t) mc.loc.set;
+      cmd->pons_c2b.mb_desc = (uint16_t) mc.loc.desc;
+      if (pons_c2b_log_on()) {
+         char sm[96];
+         fprintf(stderr, "[TU_FUSE_MB] consumer draw: fused+MB%s regions for mb#%llu (MB rt = "
+                 "set %u binding %u [%u] desc %u, MB sets 0x%x -> slots %s)\n",
+                 mc.pp ? "+probe" : "", (unsigned long long) mc.seq, mc.loc.set,
+                 mc.loc.binding, mc.loc.elem, mc.loc.desc, (unsigned) mc.mask,
+                 pons_c2_slots_str(mc.slots, sm, sizeof(sm)));
+      }
+   }
+   cmd->state.rp.disable_gmem = true;
+   cmd->state.rp.force_render_mode_reason = "PONS C2 fused bloom composite";
+   cmd->pons_c2.has_cons = true;
+   cmd->pons_c2.has_probe = pprog != NULL;
+   cmd->pons_c2.claim_seq = seq;
+   cmd->pons_c2.tex_set = (uint8_t) loc.set;
+   cmd->pons_c2.tex_desc = (uint16_t) loc.desc;
+   cmd->pons_c2.lay_indep = indep;
+   cmd->pons_c2.claim_prod_indep = pindep;
+   cmd->pons_c2.claim_prod_mask = (uint8_t) pmask;
+   if (pons_c2_log_on()) {
+      char sm[96];
+      fprintf(stderr, "[TU_FUSE_BLOOM] consumer draw: orig+fused%s regions for bloom#%llu "
+              "(rt = set %u binding %u [%u] desc %u, layout %s, sets bound=%u, producer "
+              "layout %s sets 0x%x -> slots %s, S=%u)\n",
+              pprog ? "+probe" : "", (unsigned long long) seq, loc.set, loc.binding,
+              loc.elem, loc.desc, indep ? "independent" : "merged", ds->max_sets_bound,
+              pindep ? "independent" : "merged", (unsigned) pmask,
+              pons_c2_slots_str(slots, sm, sizeof(sm)), S);
+   }
+   return true;
+}
+
+template <chip CHIP>
+static bool
+pons_c2_try_draw(struct tu_cmd_buffer *cmd, uint32_t vertexCount,
+                 uint32_t instanceCount, uint32_t firstVertex,
+                 uint32_t firstInstance)
+{
+   struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   uint64_t id = 0;
+   uint32_t smask = 0;   /* PONS v127c: descriptor sets the FS reads */
+   bool indep = false;
+   const int kind = fs ? pons_c2_fs_info(fs, &id, &smask, &indep) : 0;
+   if (!kind)
+      return false;
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_pred_bit)
+      return false;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ||
+       cmd->state.rp.drawcall_count != 0 || cmd->pons_c2.has_prod ||
+       cmd->pons_c2.has_cons || cmd->pons_c2b.has_prod) {   /* + PONS v130 C2b */
+      if (pons_c2_log_on() || (kind == 3 && pons_c2b_log_on()))
+         fprintf(stderr, "[TU_FUSE_BLOOM] %s draw: plain (not the first draw of a "
+                 "render-pass secondary)\n",
+                 kind == 1 ? "producer" : kind == 3 ? "MB producer" : "consumer");
+      return false;
+   }
+   if (kind == 3)   /* PONS v130 C2b */
+      return pons_c2b_prod_draw<CHIP>(cmd, id, smask, indep, vertexCount, instanceCount,
+                                      firstVertex, firstInstance);
+   if (kind == 1)
+      return pons_c2_prod_draw<CHIP>(cmd, id, smask, indep, vertexCount, instanceCount,
+                                     firstVertex, firstInstance);
+   return pons_c2_cons_draw<CHIP>(cmd, fs, indep, vertexCount, instanceCount,
+                                  firstVertex, firstInstance);
+}
+/* ==== end PONS v127 C2 (draw) ============================================= */
+
+/* ==== PONS v128 C4: copy region / reader regions (secondaries) ============ */
+/* The draw with graphics set `set` rebound to set_iova (a private copy of that
+ * set with one descriptor changed), under predicate bit pred; everything is
+ * re-emitted (an earlier region may have been skipped), then back to the
+ * original state, which later draws re-emit. */
+template <chip CHIP>
+static void
+pons_c4_emit_set_region(struct tu_cmd_buffer *cmd, unsigned pred, unsigned set,
+                        uint64_t set_iova, uint32_t vertexCount, uint32_t instanceCount,
+                        uint32_t firstVertex, uint32_t firstInstance)
+{
+   struct tu_cs *cs = &cmd->draw_cs;
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   const uint64_t oiova = ds->set_iova[set];
+   ds->set_iova[set] = set_iova | (oiova & 0x3full);
+   cmd->state.dirty |= PONS_C1_GFX_DIRTY;
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(pred));
+   pons_c1_emit_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
+                           firstInstance);
+   tu_cond_exec_end(cs);
+   ds->set_iova[set] = oiova;
+   cmd->state.dirty |= PONS_C1_GFX_DIRTY;
+}
+
+/* A private copy (sub_cs, lives as long as this command buffer) of bound
+ * graphics set `set`, with descriptor index desc replaced by d (16 dwords). */
+static const char *
+pons_c4_set_copy(struct tu_cmd_buffer *cmd, unsigned set, uint32_t desc,
+                 const uint32_t *d, uint64_t *iova)
+{
+   const struct tu_descriptor_set *s =
+      cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS].sets[set];
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   if (!s || !s->mapped_ptr || !s->size)
+      return "set not readable";
+   if ((desc + 1) * desc_bytes > s->size)
+      return "descriptor outside its set";
+   struct tu_cs_memory mem;
+   if (tu_cs_alloc(&cmd->sub_cs, DIV_ROUND_UP(s->size, desc_bytes),
+                   FDL6_TEX_CONST_DWORDS, &mem) != VK_SUCCESS)
+      return "out of command memory";
+   memcpy(mem.map, s->mapped_ptr, s->size);
+   memcpy(mem.map + desc * FDL6_TEX_CONST_DWORDS, d, desc_bytes);
+   *iova = mem.iova;
+   return NULL;
+}
+
+/* rgb channels of a texture descriptor are not swizzled */
+template <chip CHIP>
+static bool
+pons_c4_rgb_identity(uint32_t *d)
+{
+   if (CHIP >= A8XX) {
+      const uint32_t x = pkt_field_get(A8XX_TEX_MEMOBJ_3_SWIZ_X, d[3]);
+      const uint32_t y = pkt_field_get(A8XX_TEX_MEMOBJ_3_SWIZ_Y, d[3]);
+      const uint32_t z = pkt_field_get(A8XX_TEX_MEMOBJ_3_SWIZ_Z, d[3]);
+      return (x == A8XX_SWIZ_IDENTITY || x == A8XX_SWIZ_X) &&
+             (y == A8XX_SWIZ_IDENTITY || y == A8XX_SWIZ_Y) &&
+             (z == A8XX_SWIZ_IDENTITY || z == A8XX_SWIZ_Z) &&
+             !(d[4] & A8XX_TEX_MEMOBJ_4_SRGB);
+   }
+   return pkt_field_get(A6XX_TEX_MEMOBJ_0_SWIZ_X, d[0]) == A6XX_TEX_X &&
+          pkt_field_get(A6XX_TEX_MEMOBJ_0_SWIZ_Y, d[0]) == A6XX_TEX_Y &&
+          pkt_field_get(A6XX_TEX_MEMOBJ_0_SWIZ_Z, d[0]) == A6XX_TEX_Z &&
+          !(d[0] & A6XX_TEX_MEMOBJ_0_SRGB);
+}
+
+/* the reader's descriptor of the copy RT equals the source descriptor once
+ * its base and UBWC flag addresses are the source's */
+template <chip CHIP>
+static bool
+pons_c4_desc_equiv(const uint32_t *rd, const uint32_t *sd)
+{
+   uint32_t t[FDL6_TEX_CONST_DWORDS], s[FDL6_TEX_CONST_DWORDS];
+   memcpy(t, rd, sizeof(t));
+   memcpy(s, sd, sizeof(s));
+   tu_desc_set_addr<CHIP>(t, tu_desc_get_addr<CHIP>(s));
+   tu_desc_set_ubwc<CHIP>(t, tu_desc_get_ubwc<CHIP>(s));
+   return !memcmp(t, s, sizeof(t));
+}
+
+/* the copy draw's source: the only image descriptor bound (and, for the G2
+ * probe, the only sampler) */
+struct pons_c4_src {
+   uint32_t desc[FDL6_TEX_CONST_DWORDS];
+   unsigned nimg, nsamp, samp_set;
+   uint32_t samp_off;   /* byte offset in its set */
+};
+
+template <chip CHIP>
+static const char *
+pons_c4_find_src(struct tu_cmd_buffer *cmd, struct pons_c4_src *f)
+{
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   unsigned scanned = 0;
+   bool sampled = false;
+   for (unsigned s = 0; s < ds->max_sets_bound && s < MAX_SETS; s++) {
+      const struct tu_descriptor_set *set = ds->sets[s];
+      if (!set || !set->layout || !set->mapped_ptr) {
+         if (ds->set_iova[s] & ~0x3full)
+            return "a bound set is not readable";
+         continue;
+      }
+      const struct tu_descriptor_set_layout *L = set->layout;
+      for (uint32_t b = 0; b < L->binding_count; b++) {
+         const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+         const bool img = B->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                          B->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                          B->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                          B->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+         const bool smp = B->type == VK_DESCRIPTOR_TYPE_SAMPLER;
+         if (!img && !smp)
+            continue;
+         for (uint32_t e = 0; e < B->array_size; e++) {
+            const uint32_t off = B->offset + e * B->size;
+            if (off % desc_bytes || off + desc_bytes > set->size)
+               break;
+            /* PONS v129 C2h: samplers do not decide which image the copy
+             * reads and are not capped: DXVK 3.2 binds its global sampler
+             * heap (one SAMPLER binding of 2048) at set 0 of every layout
+             * that uses samplers, which v128 refused ("too many") */
+            if (smp) {
+               if (f->nsamp++ == 0) {
+                  f->samp_set = s;
+                  f->samp_off = off;
+               }
+               if (f->nsamp > 16384)
+                  return "too many sampler descriptors bound";
+               continue;
+            }
+            if (++scanned > 64)
+               return "too many image descriptors bound";
+            if (f->nimg++ == 0) {
+               memcpy(f->desc, set->mapped_ptr + off / 4, sizeof(f->desc));
+               sampled = B->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            }
+         }
+      }
+   }
+   if (f->nimg != 1 || !sampled)
+      return "copy FS does not see exactly one sampled image";
+   return NULL;
+}
+
+/* the copy (fs.7757ee30): COPY region (+ PROBE region in G2 mode) */
+template <chip CHIP>
+static bool
+pons_c4_copy_draw(struct tu_cmd_buffer *cmd, uint32_t vertexCount,
+                  uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
+{
+   uint32_t w = 0, h = 0;
+   const char *why = pons_c2_check_rt_vp<CHIP>(cmd, 0, 0, &w, &h);
+   /* PONS v129 C2h: the effective blend state (the bound pipeline's static
+    * one, or the dynamic one); v128 read cmd->vk.dynamic_graphics_state only,
+    * which holds write_mask=0 for DXVK's static-blend pipelines: never armed */
+   if (!why)
+      why = pons_fuse_check_plain_rgb(cmd, NULL);
+   struct pons_c4_src f = {};
+   if (!why)
+      why = pons_c4_find_src<CHIP>(cmd, &f);
+   if (!why) {
+      uint32_t sw = 0, sh = 0;
+      tu_desc_get_dim<CHIP>(f.desc, &sw, &sh);
+      if (tu_desc_get_format<CHIP>(f.desc) != FMT6_11_11_10_FLOAT)
+         why = "source is not 11_11_10_FLOAT";
+      else if (tu_desc_get_type<CHIP>(f.desc) != A6XX_TEX_2D)
+         why = "source is not 2D";
+      else if (sw != w || sh != h)
+         why = "source extent != RT extent";
+      else if (!pons_c4_rgb_identity<CHIP>(f.desc))
+         why = "source view swizzles rgb or is sRGB";
+      else if (!tu_desc_get_addr<CHIP>(f.desc))
+         why = "source address is 0";
+   }
+   if (why) {
+      if (pons_c4_log_on())
+         fprintf(stderr, "[TU_FUSE_COPY] copy draw: plain (%s)\n", why);
+      return false;
+   }
+   /* G2 probe: the same draw with the (only) sampler set to nearest, which
+    * returns the exact source texel at the pixel centre */
+   uint64_t probe_iova = 0;
+   const char *pwhy = NULL;
+   if (pons_c4_mode() == 9) {
+      if (f.nsamp != 1) {
+         static __thread char s_p[96];   /* PONS v129 C2h: with the count */
+         snprintf(s_p, sizeof(s_p), "not exactly one sampler bound (%u, e.g. DXVK's sampler "
+                  "heap): G2 takes reader samples only", f.nsamp);
+         pwhy = s_p;
+      } else {
+         const struct tu_descriptor_set *ss =
+            cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS].sets[f.samp_set];
+         uint32_t sd[FDL6_TEX_CONST_DWORDS];
+         memcpy(sd, ss->mapped_ptr + f.samp_off / 4, sizeof(sd));
+         if (CHIP >= A8XX)
+            sd[0] &= ~(A8XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR | A8XX_TEX_SAMP_0_XY_MAG__MASK |
+                       A8XX_TEX_SAMP_0_XY_MIN__MASK | A8XX_TEX_SAMP_0_ANISO__MASK);
+         else
+            sd[0] &= ~(A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR | A6XX_TEX_SAMP_0_XY_MAG__MASK |
+                       A6XX_TEX_SAMP_0_XY_MIN__MASK | A6XX_TEX_SAMP_0_ANISO__MASK);
+         pwhy = pons_c4_set_copy(cmd, f.samp_set, f.samp_off / (FDL6_TEX_CONST_DWORDS * 4),
+                                 sd, &probe_iova);
+      }
+   }
+   tu_emit_cache_flush_renderpass<CHIP>(cmd);
+   cmd->pons_c4.in_region = true;
+   pons_fuse_emit_orig_region<CHIP>(cmd, PONS_C4_PRED_COPY, vertexCount, instanceCount,
+                                    firstVertex, firstInstance);
+   if (probe_iova)
+      pons_c4_emit_set_region<CHIP>(cmd, PONS_C4_PRED_PROBE, f.samp_set, probe_iova,
+                                    vertexCount, instanceCount, firstVertex,
+                                    firstInstance);
+   cmd->pons_c4.in_region = false;
+   /* the predicate is set by the primary right before this secondary; keep
+    * it to a single sysmem pass (no binning/BV replay of the region) */
+   cmd->state.rp.disable_gmem = true;
+   cmd->state.rp.force_render_mode_reason = "PONS C4 copy";
+   cmd->pons_c4.has_copy = true;
+   cmd->pons_c4.has_probe = probe_iova != 0;
+   cmd->pons_c4.copy_w = w;
+   cmd->pons_c4.copy_h = h;
+   cmd->pons_c4.src_va = tu_desc_get_addr<CHIP>(f.desc);
+   memcpy(cmd->pons_c4.src_desc, f.desc, sizeof(cmd->pons_c4.src_desc));
+   if (pons_c4_log_on())
+      fprintf(stderr, "[TU_FUSE_COPY] copy draw: region (src 0x%llx %ux%u%s)\n",
+              (unsigned long long) cmd->pons_c4.src_va, w, h,
+              probe_iova ? ", G2 probe region" : "");
+   if (pwhy && pons_c4_log_on())
+      fprintf(stderr, "[TU_FUSE_COPY] copy draw: no G2 probe region (%s)\n", pwhy);
+   return true;
+}
+
+/* a reader of the armed copy's RT: ORIG + FUSED regions */
+template <chip CHIP>
+static bool
+pons_c4_reader_draw(struct tu_cmd_buffer *cmd, uint32_t vertexCount,
+                    uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
+{
+   uint64_t seq = 0, dst_va = 0, lo = 0, hi = 0;
+   uint32_t sd[FDL6_TEX_CONST_DWORDS];
+   {
+      std::lock_guard<std::mutex> g(s_c4a.mtx);
+      if (!s_c4a.valid)
+         return false;
+      seq = s_c4a.seq;
+      dst_va = s_c4a.dst_va;
+      lo = s_c4a.dst_lo;
+      hi = s_c4a.dst_hi;
+      memcpy(sd, s_c4a.src_desc, sizeof(sd));
+   }
+   const unsigned touch =
+      pons_c4_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lo, hi, 0, NULL);
+   if (!touch)
+      return false;   /* does not read the copy RT */
+   const char *why = NULL;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ||
+       cmd->state.rp.drawcall_count != 0 || cmd->pons_c4.has_reader ||
+       cmd->pons_c4.has_copy)
+      why = "not the first draw of a render-pass secondary";
+   struct pons_c1_loc loc = {};
+   if (!why)
+      why = pons_fuse_find_sampled<CHIP>(cmd, dst_va, MAX_SETS, &loc, "copy RT");
+   if (!why && touch != 1)
+      why = "the copy RT image is bound more than once";
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   if (!why && !pons_c4_desc_equiv<CHIP>(ds->sets[loc.set]->mapped_ptr +
+                                            loc.desc * FDL6_TEX_CONST_DWORDS, sd))
+      why = "its descriptor of the copy RT differs from the source descriptor "
+            "beyond the addresses";
+   uint64_t iova = 0;
+   if (!why)
+      why = pons_c4_set_copy(cmd, loc.set, loc.desc, sd, &iova);
+   if (why) {
+      if (pons_c4_log_on())
+         fprintf(stderr, "[TU_FUSE_COPY] reader draw: plain (%s) for copy#%llu\n", why,
+                 (unsigned long long) seq);
+      return false;   /* tu6_draw_common flags it as a plain read */
+   }
+   tu_emit_cache_flush_renderpass<CHIP>(cmd);
+   cmd->pons_c4.in_region = true;
+   pons_fuse_emit_orig_region<CHIP>(cmd, PONS_C4_PRED_ORIG, vertexCount, instanceCount,
+                                    firstVertex, firstInstance);
+   pons_c4_emit_set_region<CHIP>(cmd, PONS_C4_PRED_FUSED, loc.set, iova, vertexCount,
+                                 instanceCount, firstVertex, firstInstance);
+   cmd->pons_c4.in_region = false;
+   cmd->state.rp.disable_gmem = true;
+   cmd->state.rp.force_render_mode_reason = "PONS C4 copy reader";
+   cmd->pons_c4.has_reader = true;
+   cmd->pons_c4.claim_seq = seq;
+   cmd->pons_c4.rd_set = (uint8_t) loc.set;
+   cmd->pons_c4.rd_desc = (uint16_t) loc.desc;
+   if (pons_c4_log_on())
+      fprintf(stderr, "[TU_FUSE_COPY] reader draw: orig+fused regions for copy#%llu "
+              "(rt = set %u binding %u [%u] desc %u, sets bound=%u)\n",
+              (unsigned long long) seq, loc.set, loc.binding, loc.elem, loc.desc,
+              ds->max_sets_bound);
+   return true;
+}
+
+template <chip CHIP>
+static bool
+pons_c4_try_draw(struct tu_cmd_buffer *cmd, uint32_t vertexCount,
+                 uint32_t instanceCount, uint32_t firstVertex,
+                 uint32_t firstInstance)
+{
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_pred_bit)
+      return false;
+   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   if (fs && fs->pons_c4_kind == 1) {
+      if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+          !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ||
+          cmd->state.rp.drawcall_count != 0 || cmd->pons_c4.has_copy ||
+          cmd->pons_c4.has_reader) {
+         if (pons_c4_log_on())
+            fprintf(stderr, "[TU_FUSE_COPY] copy draw: plain (not the first draw of a "
+                    "render-pass secondary)\n");
+         return false;
+      }
+      return pons_c4_copy_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
+                                     firstInstance);
+   }
+   return pons_c4_reader_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
+                                    firstInstance);
+}
+/* ==== end PONS v128 C4 (draw) ============================================= */
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDraw(VkCommandBuffer commandBuffer,
@@ -9357,14 +14792,40 @@ tu_CmdDraw(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    struct tu_cs *cs = &cmd->draw_cs;
 
+   if (__builtin_expect(pons_c1_mode() != 0, 0) &&   /* PONS v122 C1 */
+       pons_c1_try_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
+                              firstInstance))
+      return;
+   if (__builtin_expect(pons_c2_mode() != 0, 0) &&   /* PONS v127 C2 */
+       pons_c2_try_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
+                              firstInstance))
+      return;
+   if (__builtin_expect(pons_c4_mode() != 0, 0) &&   /* PONS v128 C4 */
+       pons_c4_try_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
+                              firstInstance))
+      return;
+
    tu6_emit_vs_params(cmd, NULL, 0, firstVertex, firstInstance);
 
    tu6_draw_common<CHIP>(cmd, cs, false, vertexCount);
 
+   uint64_t fst_i0 = 0, fst_i1 = 0;
+   bool fst_on = false;
+   if (__builtin_expect(pons_fs_timing_enabled(), 0)) {
+      if (pons_fs_timing_alloc(cmd, vertexCount * instanceCount, &fst_i0, &fst_i1) != UINT32_MAX) {
+         tu_cs_emit_wfi(cs);
+         cs->reg_to_mem(fst_i0, CP_ALWAYS_ON_COUNTER(CHIP));
+         fst_on = true;
+      }
+   }
    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 3);
    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
    tu_cs_emit(cs, instanceCount);
    tu_cs_emit(cs, vertexCount);
+   if (__builtin_expect(fst_on, 0)) {
+      tu_cs_emit_wfi(cs);
+      cs->reg_to_mem(fst_i1, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
 
    trace_end_draw(&cmd->rp_trace, cs);
 }
@@ -9435,6 +14896,27 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
 
    tu6_draw_common<CHIP>(cmd, cs, true, indexCount);
 
+   uint64_t fst_i0 = 0, fst_i1 = 0;
+   bool fst_on = false;
+   if (__builtin_expect(pons_fs_timing_enabled(), 0)) {
+      if (pons_fs_timing_alloc(cmd, indexCount * instanceCount, &fst_i0, &fst_i1) != UINT32_MAX) {
+         tu_cs_emit_wfi(cs);
+         cs->reg_to_mem(fst_i0, CP_ALWAYS_ON_COUNTER(CHIP));
+         fst_on = true;
+      }
+   }
+   {
+      static int s_diag_di = -1;
+      if (s_diag_di < 0) { const char *e = getenv("TU_DIAG_V112"); s_diag_di = (e && e[0] == '1') ? 1 : 0; }
+      if (__builtin_expect(s_diag_di, 0) && cmd->state.rp.pons_top_fs[0] &&
+          strstr(cmd->state.rp.pons_top_fs, "ac6cdd946453")) {
+         static uint32_t s_di_n = 0;
+         if (s_di_n >= 250u && s_di_n < 285u)
+            fprintf(stderr, "[TU_DIAG_UI_DI #%u] idxCnt=%u instCnt=%u firstIdx=%u vOff=%d firstInst=%u\n",
+                    s_di_n, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+         s_di_n++;
+      }
+   }
    tu_cs_emit_pkt7(cs, CP_DRAW_INDX_OFFSET, 7);
    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_DMA));
    tu_cs_emit(cs, instanceCount);
@@ -9442,6 +14924,10 @@ tu_CmdDrawIndexed(VkCommandBuffer commandBuffer,
    tu_cs_emit(cs, firstIndex);
    tu_cs_emit_qw(cs, cmd->state.index_va);
    tu_cs_emit(cs, cmd->state.max_index_count);
+   if (__builtin_expect(fst_on, 0)) {
+      tu_cs_emit_wfi(cs);
+      cs->reg_to_mem(fst_i1, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
 
    trace_end_draw(&cmd->rp_trace, cs);
 }
@@ -9627,6 +15113,15 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
       draw_wfm(cmd);
 
    tu6_draw_common<CHIP>(cmd, cs, true, 0);
+   uint64_t fst_i0 = 0, fst_i1 = 0;
+   bool fst_on = false;
+   if (__builtin_expect(pons_fs_timing_enabled(), 0)) {
+      if (pons_fs_timing_alloc(cmd, drawCount, &fst_i0, &fst_i1) != UINT32_MAX) {
+         tu_cs_emit_wfi(cs);
+         cs->reg_to_mem(fst_i0, CP_ALWAYS_ON_COUNTER(CHIP));
+         fst_on = true;
+      }
+   }
 
    if (legacy) {
       uint64_t indirect_va = vk_buffer_address(&buf->vk, offset);
@@ -9637,7 +15132,11 @@ tu_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
          tu_cs_emit(cs, cmd->state.max_index_count);
          tu_cs_emit_qw(cs, indirect_va + (uint64_t) i * stride);
       }
-      trace_end_draw(&cmd->rp_trace, cs);
+      if (__builtin_expect(fst_on, 0)) {
+      tu_cs_emit_wfi(cs);
+      cs->reg_to_mem(fst_i1, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
+   trace_end_draw(&cmd->rp_trace, cs);
       return;
    }
 
@@ -10224,6 +15723,152 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
 }
 
 /* num_groups is NULL when it is not known. */
+namespace {
+struct PonsCsTimingSlot {
+   char blake3[16];
+   uint32_t wg_x, wg_y, wg_z, instrs, waves, lx, ly, lz;
+};
+struct PonsCsTimingState {
+   pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+   struct tu_bo *bo = NULL;
+   uint64_t *ts = NULL;
+   PonsCsTimingSlot *meta = NULL;
+   uint32_t cap = 65536;
+   uint32_t cursor = 0;
+   int enabled = -1;
+};
+static PonsCsTimingState s_cst;
+
+static bool pons_cs_timing_enabled() {
+   if (__builtin_expect(s_cst.enabled < 0, 0)) {
+      const char *v = getenv("TU_CS_TIMING");
+      s_cst.enabled = (v && v[0] == '1') ? 1 : 0;
+   }
+   return s_cst.enabled == 1;
+}
+
+/* PONS v119e: RP timeline restricted to the exact time window of the CS dump */
+static void pons_tl_sync_rp(uint32_t start, uint32_t slot)
+{
+   uint64_t tmin = UINT64_MAX, tmax = 0;
+   for (uint32_t i = start; i < slot; i++) {
+      uint64_t t0 = __atomic_load_n(&s_cst.ts[2u * i], __ATOMIC_RELAXED);
+      uint64_t t1 = __atomic_load_n(&s_cst.ts[2u * i + 1u], __ATOMIC_RELAXED);
+      if (t0 && t1 && t1 >= t0 && (t1 - t0) < 19200000ull * 2ull) {
+         if (t0 < tmin) tmin = t0;
+         if (t1 > tmax) tmax = t1;
+      }
+   }
+   if (!s_rpt.ts || !s_rpt.meta || tmax == 0)
+      return;
+   pthread_mutex_lock(&s_rpt.mtx);
+   FILE *tf = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/frame_timeline_rp_sync.tsv", "w");
+   if (tf) {
+      fprintf(tf, "type\tidx\tt0\tt1\tdur_us\tinfo\textra\n");
+      uint32_t n = s_rpt.cursor < s_rpt.cap ? s_rpt.cursor : s_rpt.cap;
+      for (uint32_t i = 0; i < n; i++) {
+         uint64_t t0 = __atomic_load_n(&s_rpt.ts[2u * i], __ATOMIC_RELAXED);
+         uint64_t t1 = __atomic_load_n(&s_rpt.ts[2u * i + 1u], __ATOMIC_RELAXED);
+         if (t0 && t1 && t1 >= t0 && t0 >= tmin && t0 <= tmax && (t1 - t0) < 19200000ull * 2ull)
+            fprintf(tf, "RP\t%u\t%llu\t%llu\t%.1f\t%s\tdraws=%u\n", i,
+                    (unsigned long long)t0, (unsigned long long)t1,
+                    (double)(t1 - t0) / 19.2, s_rpt.meta[i].key, s_rpt.meta[i].draws);
+      }
+      fclose(tf);
+   }
+   pthread_mutex_unlock(&s_rpt.mtx);
+}
+
+static uint32_t pons_cs_timing_alloc(struct tu_device *dev, const struct ir3_shader_variant *v,
+                                     const struct tu_dispatch_info *info, uint64_t *out_iova0, uint64_t *out_iova1) {
+   pthread_mutex_lock(&s_cst.mtx);
+   if (!s_cst.bo) {
+      if (tu_bo_init_new(dev, NULL, &s_cst.bo, (uint64_t)s_cst.cap * 16ull, TU_BO_ALLOC_NO_FLAGS, "pons_cs_timing") == VK_SUCCESS &&
+          tu_bo_map(dev, s_cst.bo, NULL) == VK_SUCCESS) {
+         s_cst.ts = (uint64_t *)s_cst.bo->map;
+         memset(s_cst.ts, 0, (size_t)s_cst.cap * 16u);
+         s_cst.meta = (PonsCsTimingSlot *)calloc(s_cst.cap, sizeof(PonsCsTimingSlot));
+      } else {
+         s_cst.enabled = 0;
+         pthread_mutex_unlock(&s_cst.mtx);
+         return UINT32_MAX;
+      }
+   }
+   uint32_t slot = s_cst.cursor++;
+   if (slot >= s_cst.cap) {
+      pthread_mutex_unlock(&s_cst.mtx);
+      return UINT32_MAX;
+   }
+   PonsCsTimingSlot *m = &s_cst.meta[slot];
+   snprintf(m->blake3, sizeof(m->blake3), "%.12s", v ? v->blake3_str : "?");
+   m->wg_x = info->indirect ? 0 : info->blocks[0];
+   m->wg_y = info->indirect ? 0 : info->blocks[1];
+   m->wg_z = info->indirect ? 0 : info->blocks[2];
+   m->instrs = v ? v->info.instrs_count : 0;
+   m->waves = v ? v->info.max_waves : 0;
+   m->lx = v ? v->local_size[0] : 0;
+   m->ly = v ? v->local_size[1] : 0;
+   m->lz = v ? v->local_size[2] : 0;
+   *out_iova0 = s_cst.bo->iova + (uint64_t)slot * 16ull;
+   *out_iova1 = *out_iova0 + 8ull;
+
+   if (slot > 0 && (slot & 1023u) == 0u) {
+      struct Agg { uint64_t ticks = 0, calls = 0, wg = 0; uint32_t instrs = 0, waves = 0, lx = 0, ly = 0; };
+      std::unordered_map<std::string, Agg> agg;
+      for (uint32_t i = 0; i < slot; i++) {
+         uint64_t t0 = __atomic_load_n(&s_cst.ts[2u * i], __ATOMIC_RELAXED);
+         uint64_t t1 = __atomic_load_n(&s_cst.ts[2u * i + 1u], __ATOMIC_RELAXED);
+         if (t0 && t1 && t1 >= t0 && (t1 - t0) < 19200000ull * 2ull) {
+            auto &a = agg[s_cst.meta[i].blake3];
+            a.ticks += (t1 - t0);
+            a.calls++;
+            a.wg += (uint64_t)s_cst.meta[i].wg_x * s_cst.meta[i].wg_y * s_cst.meta[i].wg_z;
+            a.instrs = s_cst.meta[i].instrs;
+            a.waves = s_cst.meta[i].waves;
+            a.lx = s_cst.meta[i].lx;
+            a.ly = s_cst.meta[i].ly;
+         }
+      }
+      FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/gpu_prof_cs_timing.tsv", "w");
+      if (f) {
+         fprintf(f, "blake3\ttotal_us\tcalls\tavg_us\ttotal_wg\tinstrs\twaves\tlx\tly\n");
+         for (const auto &kv : agg) {
+            double us = (double)kv.second.ticks / 19.2;
+            fprintf(f, "%s\t%.1f\t%llu\t%.1f\t%llu\t%u\t%u\t%u\t%u\n",
+                    kv.first.c_str(), us, (unsigned long long)kv.second.calls,
+                    kv.second.calls ? us / kv.second.calls : 0.0,
+                    (unsigned long long)kv.second.wg,
+                    kv.second.instrs, kv.second.waves, kv.second.lx, kv.second.ly);
+         }
+         fclose(f);
+      }
+      const char *tlv = getenv("TU_FRAME_TIMELINE");
+      if (tlv && tlv[0] == '1' && slot >= 512u) {
+         FILE *tf = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/frame_timeline_cs.tsv", "w");
+         if (tf) {
+            fprintf(tf, "type\tidx\tt0\tt1\tdur_us\tinfo\textra\n");
+            uint32_t start = (slot > 2400u) ? (slot - 2400u) : 0u;
+            for (uint32_t i = start; i < slot; i++) {
+               uint64_t t0 = __atomic_load_n(&s_cst.ts[2u * i], __ATOMIC_RELAXED);
+               uint64_t t1 = __atomic_load_n(&s_cst.ts[2u * i + 1u], __ATOMIC_RELAXED);
+               if (t0 && t1 && t1 >= t0 && (t1 - t0) < 19200000ull * 2ull) {
+                  fprintf(tf, "CS\t%u\t%llu\t%llu\t%.1f\tcs.%s\twg=%ux%ux%u_w%u_i%u\n",
+                          i, (unsigned long long)t0, (unsigned long long)t1,
+                          (double)(t1 - t0) / 19.2, s_cst.meta[i].blake3,
+                          s_cst.meta[i].wg_x, s_cst.meta[i].wg_y, s_cst.meta[i].wg_z,
+                          s_cst.meta[i].waves, s_cst.meta[i].instrs);
+               }
+            }
+            fclose(tf);
+         }
+         pons_tl_sync_rp((slot > 2400u) ? (slot - 2400u) : 0u, slot);
+      }
+   }
+   pthread_mutex_unlock(&s_cst.mtx);
+   return slot;
+}
+} // anonymous namespace
+
 template <chip CHIP>
 static struct tu_reg_value
 tu_cs_wge_cntl(const struct tu_device *dev, const struct ir3_shader_variant *v, const uint32_t *num_groups)
@@ -10245,47 +15890,54 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
        (info->blocks[0] == 0 || info->blocks[1] == 0 || info->blocks[2] == 0))
       return;
 
-   struct tu_cs *cs = &cmd->cs;
    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   bool use_lpac = cmd->lpac_active && !cmd->lpac_sealed &&
+                   !info->indirect &&
+                   shader && !shader->variant->info.uses_ray_intersection &&
+                   !cmd->device->dbg_renderpass_stomp_cs;
+   if (!use_lpac && !cmd->lpac_sealed)
+      tu_lpac_seal(cmd);
+   if (__builtin_expect(PONS_FUSE_WATCH(cmd), 0))
+      pons_lpac_trace(cmd, use_lpac ? "D" : (info->indirect ? "di" : "d"));
+
+   struct tu_cs *cs = use_lpac ? tu_lpac_acquire_cs(cmd) : &cmd->cs;
+   if (__builtin_expect(pons_gpu_prof_enabled(), 0) && shader) {
+      uint64_t wg = info->indirect ? 0ull : ((uint64_t)info->blocks[0] * info->blocks[1] * info->blocks[2]);
+      pons_prof_record(shader->variant, wg, info->indirect != 0);
+   }
 
    bool emit_instrlen_workaround =
+      !use_lpac &&
       shader->variant->instrlen >
       cmd->device->physical_device->info->props.instr_cache_size;
 
-   /* We don't use draw states for dispatches, so the bound pipeline
-    * could be overwritten by reg stomping in a renderpass or blit.
-    */
-   if (cmd->device->dbg_renderpass_stomp_cs) {
+   if (use_lpac) {
+      if (cmd->lpac_bound_shader != shader || cmd->state.cs_pipeline_dirty) {
+         tu_cs_emit_state_ib(cs, shader->state);
+         cmd->lpac_bound_shader = shader;
+         cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+         cmd->state.cs_pipeline_dirty = false;
+      }
+      cmd->lpac_dispatches++;
+      cmd->lpac_total_wgs += (uint64_t)info->blocks[0] * info->blocks[1] * info->blocks[2];
+   } else if ((pons_lpac_log_enabled() && cmd->lpac_seal_ra && (cmd->lpac_post_seal_disp++, cmd->lpac_post_seal_wgs += info->indirect ? 0ull : (uint64_t)info->blocks[0] * info->blocks[1] * info->blocks[2], false)) ||
+              cmd->device->dbg_renderpass_stomp_cs || cmd->state.cs_pipeline_dirty) {
       tu_cs_emit_state_ib(&cmd->cs, shader->state);
       cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      cmd->state.cs_pipeline_dirty = false;
    }
 
-   /* There appears to be a HW bug where in some rare circumstances it appears
-    * to accidentally use the FS instrlen instead of the CS instrlen, which
-    * affects all known gens. Based on various experiments it appears that the
-    * issue is that when prefetching a branch destination and there is a cache
-    * miss, when fetching from memory the HW bounds-checks the fetch against
-    * SP_CS_INSTR_SIZE, except when one of the two register contexts is active
-    * it accidentally fetches SP_PS_INSTR_SIZE from the other (inactive)
-    * context. To workaround it we set the FS instrlen here and do a dummy
-    * event to roll the context (because it fetches SP_PS_INSTR_SIZE from the
-    * "wrong" context). Because the bug seems to involve cache misses, we
-    * don't emit this if the entire CS program fits in cache, which will
-    * hopefully be the majority of cases.
-    *
-    * See https://gitlab.freedesktop.org/mesa/mesa/-/issues/5892
-    */
    if (emit_instrlen_workaround) {
       tu_cs_emit_regs(cs, A6XX_SP_PS_INSTR_SIZE(shader->variant->instrlen));
       tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
    }
 
-   cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
-
-   /* TODO: We could probably flush less if we add a compute_flush_bits
-    * bitfield.
-    */
-   tu_emit_cache_flush<CHIP>(cmd);
+   if (!use_lpac) {
+      cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
+      tu_emit_cache_flush<CHIP>(cmd);
+   } else {
+      tu6_emit_lpac_flushes_impl<CHIP>(cmd, cs);
+   }
 
    /* note: no reason to have this in a separate IB */
    tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
@@ -10293,7 +15945,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
    tu_emit_compute_driver_params<CHIP>(cmd, cs, info);
 
    if (cmd->state.dirty & TU_CMD_DIRTY_COMPUTE_DESC_SETS) {
-      tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
+      tu6_emit_descriptor_sets<CHIP>(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cs);
       tu_cs_emit_state_ib(cs, cmd->state.compute_load_state);
    }
 
@@ -10451,6 +16103,27 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
    }
 
+   if (__builtin_expect(pons_rt_on(), 0) && shader)   /* PONS v121 G1 */
+      pons_rt_dispatch<CHIP>(cmd, info->blocks, info->indirect != 0, use_lpac);
+   uint64_t pons_cs_iova0 = 0, pons_cs_iova1 = 0;
+   bool pons_cs_timed = false;
+   if (__builtin_expect(pons_cs_timing_enabled(), 0) && shader) {
+      if (pons_cs_timing_alloc(cmd->device, shader->variant, info, &pons_cs_iova0, &pons_cs_iova1) != UINT32_MAX) {
+         tu_cs_emit_wfi(cs);
+         cs->reg_to_mem(pons_cs_iova0, CP_ALWAYS_ON_COUNTER(CHIP));
+         pons_cs_timed = true;
+      }
+   }
+   uint64_t wf_cs_i0 = 0, wf_cs_i1 = 0;
+   bool wf_cs_timed = false;
+   if (__builtin_expect(pons_wf_enabled(), 0) && shader) {
+      if (pons_wf_alloc(cmd->device, PONS_WF_DISPATCH, 0, 0, &wf_cs_i0, &wf_cs_i1)) {
+         tu_cs_emit_wfi(cs);
+         cs->reg_to_mem(wf_cs_i0, CP_ALWAYS_ON_COUNTER(CHIP));
+         wf_cs_timed = true;
+      }
+   }
+
    if (info->indirect) {
       trace_start_compute_indirect(&cmd->trace, cs, cmd, info->unaligned,
                                    const_cast<char *>(shader->variant->blake3_str));
@@ -10499,6 +16172,14 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
       trace_end_compute(&cmd->trace, cs);
    }
+   if (__builtin_expect(pons_cs_timed, 0)) {
+      tu_cs_emit_wfi(cs);
+      cs->reg_to_mem(pons_cs_iova1, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
+   if (__builtin_expect(wf_cs_timed, 0)) {
+      tu_cs_emit_wfi(cs);
+      cs->reg_to_mem(wf_cs_i1, CP_ALWAYS_ON_COUNTER(CHIP));
+   }
 
    /* For the workaround above, because it's using the "wrong" context for
     * SP_PS_INSTR_SIZE we should emit another dummy event write to avoid a
@@ -10512,6 +16193,135 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
 
    cmd->state.total_dispatches++;
 }
+
+/* ==== PONS v122 C1: CAS dispatch under a host-patchable predicate ======== */
+template <chip CHIP>
+static const char *
+pons_c1_check_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info,
+                       struct tu_shader *sh, uint64_t *u0, uint64_t *t0,
+                       uint64_t *set_iova, uint32_t *W, uint32_t *H)
+{
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_pred_bit)
+      return "no CP predicate bits on this GPU";
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      return "secondary command buffer";
+   if (cmd->state.pass)
+      return "inside a render pass";
+   if (cmd->lpac_active && !cmd->lpac_sealed)
+      return "v119 LPAC prefix still open";
+   if (info->indirect || info->unaligned)
+      return "indirect/unaligned dispatch";
+   const uint16_t *ls = sh->variant->local_size;
+   if (ls[0] != 64 || ls[1] != 1 || ls[2] != 1)
+      return "local size != 64x1x1";
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   struct tu_descriptor_set *set = ds->sets[0];
+   if (!set || !set->layout || !set->mapped_ptr || set->layout->binding_count < 3)
+      return "CAS set 0 not bound/mapped";
+   const struct tu_descriptor_set_binding_layout *B = set->layout->binding;
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   if (B[0].type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+       B[1].type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+       B[2].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+       B[0].offset != 0 * desc_bytes || B[1].offset != 1 * desc_bytes ||
+       B[2].offset != 2 * desc_bytes)
+      return "CAS set 0 layout";
+   uint32_t *d0 = set->mapped_ptr + B[0].offset / 4;
+   uint32_t *d1 = set->mapped_ptr + B[1].offset / 4;
+   if (tu_desc_get_format<CHIP>(d0) != FMT6_11_11_10_FLOAT)
+      return "t0 is not B10G11R11";
+   if (tu_desc_get_format<CHIP>(d1) != FMT6_16_16_16_16_FLOAT)
+      return "u0 is not RGBA16F";
+   uint32_t w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+   tu_desc_get_dim<CHIP>(d0, &w0, &h0);
+   tu_desc_get_dim<CHIP>(d1, &w1, &h1);
+   if (!w0 || w0 != w1 || h0 != h1)
+      return "t0/u0 extent mismatch";
+   if (info->blocks[0] * 16 != w0 || info->blocks[1] * 16 != h0 ||
+       info->blocks[2] != 1)
+      return "grid != extent/16";
+   *u0 = tu_desc_get_addr<CHIP>(d1);
+   *t0 = tu_desc_get_addr<CHIP>(d0);
+   *set_iova = ds->set_iova[0];
+   *W = w0;
+   *H = h0;
+   return NULL;
+}
+
+template <chip CHIP>
+static bool
+pons_c1_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info)
+{
+   struct tu_shader *sh = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   if (!sh || sh->pons_c1_kind != 1)
+      return false;
+   if (pons_c1_mode() == 9)
+      pons_c1_g2_poll(cmd->device);
+   if (cmd->pons_c1.armed && !cmd->pons_c1.decided) {
+      cmd->pons_c1.decided = true;
+      pons_c1_decision(cmd, false, "another CAS dispatch before the tonemap");
+   }
+   cmd->pons_c1.armed = false;
+
+   uint64_t u0 = 0, t0 = 0, set_iova = 0;
+   uint32_t W = 0, H = 0;
+   const char *why = pons_c1_check_dispatch<CHIP>(cmd, info, sh, &u0, &t0,
+                                                  &set_iova, &W, &H);
+   uint64_t seq;
+   {
+      std::lock_guard<std::mutex> g(s_c1a.mtx);
+      seq = ++s_c1a.next_seq;
+      if (why)
+         s_c1a.valid = false;
+   }
+   if (why) {
+      if (pons_c1_log_on())
+         fprintf(stderr, "[TU_FUSE_CAS] cas#%llu NOT ARMED: %s\n",
+                 (unsigned long long) seq, why);
+      return false;
+   }
+
+   struct tu_cs *cs = &cmd->cs;
+   /* barrier flushes before the CAS must happen whether or not it runs */
+   tu_emit_cache_flush<CHIP>(cmd);
+   tu7_set_pred_mask(cs, 1u << PONS_C1_PRED_CS, 1u << PONS_C1_PRED_CS);
+   uint32_t *run_val = cs->cur - 1;
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(PONS_C1_PRED_CS));
+   tu_dispatch<CHIP>(cmd, info);
+   tu_cond_exec_end(cs);
+   /* the region may be skipped on the GPU: the next dispatch must re-emit
+    * whatever tu_dispatch() emits only when dirty (descriptors, and the
+    * program state when it was bound lazily, e.g. after an LPAC seal) */
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   cmd->state.cs_pipeline_dirty = true;
+
+   cmd->pons_c1.armed = true;
+   cmd->pons_c1.nbtw = 0;
+   cmd->pons_c1.decided = false;
+   cmd->pons_c1.rp_seen = false;
+   cmd->pons_c1.rp_ok = false;
+   cmd->pons_c1.why = NULL;
+   cmd->pons_c1.seq = seq;
+   cmd->pons_c1.run_val = run_val;
+   cmd->pons_c1.cs_mark = cs->cur;
+   cmd->pons_c1.cs_mark_entries = cs->entry_count;
+   cmd->pons_c1.W = W;
+   cmd->pons_c1.H = H;
+   {
+      std::lock_guard<std::mutex> g(s_c1a.mtx);
+      s_c1a.valid = true;
+      s_c1a.claimed = false;
+      s_c1a.seq = seq;
+      s_c1a.u0_va = u0;
+      s_c1a.t0_va = t0;
+      s_c1a.set_iova = set_iova;
+      s_c1a.W = W;
+      s_c1a.H = H;
+   }
+   return true;
+}
+/* ==== end PONS v122 C1 (dispatch) ========================================= */
 
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
@@ -10533,6 +16343,9 @@ tu_CmdDispatchBase(VkCommandBuffer commandBuffer,
    info.offsets[0] = base_x;
    info.offsets[1] = base_y;
    info.offsets[2] = base_z;
+   if (__builtin_expect(pons_c1_mode() != 0, 0) &&   /* PONS v122 C1 */
+       pons_c1_dispatch<CHIP>(cmd_buffer, &info))
+      return;
    tu_dispatch<CHIP>(cmd_buffer, &info);
 }
 TU_GENX(tu_CmdDispatchBase);
@@ -10697,6 +16510,17 @@ tu_CmdEndRendering2EXT(VkCommandBuffer commandBuffer,
    if (!cmd_buffer->state.suspending) {
       cmd_buffer->state.total_renderpasses++;
    }
+
+   if (__builtin_expect(cmd_buffer->pons_c1.g2_sec != NULL, 0))   /* PONS v122 C1 */
+      pons_c1_g2_after_rp(cmd_buffer);
+   if (__builtin_expect(cmd_buffer->pons_c2.armed || cmd_buffer->pons_c2b.armed, 0))
+      pons_c2_on_end_rendering(cmd_buffer);   /* PONS v127 C2, v130 C2b */
+   if (__builtin_expect(cmd_buffer->pons_c2.g2_sec != NULL, 0))   /* PONS v127 C2 */
+      pons_c2_g2_after_rp(cmd_buffer);
+   if (__builtin_expect(cmd_buffer->pons_c4.cur_r11, 0))   /* PONS v128 C4 */
+      pons_c4_on_end_rendering(cmd_buffer);
+   if (__builtin_expect(cmd_buffer->pons_c4.g2_sec != NULL, 0))   /* PONS v128 C4 */
+      pons_c4_g2_after_rp(cmd_buffer);
 }
 
 void
@@ -10734,12 +16558,23 @@ tu_barrier(struct tu_cmd_buffer *cmd,
             dst_access_mask2 = access3->dstAccessMask3;
          }
 
+         int cb_mode = cmd->state.pass ? 0 : pons_cs_copy_buf_mode();
+         int src_tmode = 0;
+         if (cb_mode >= 3)
+            src_tmode = cmd->state.transfer_ccu_dirty ? 0 : (cmd->state.cs_buf_uche_dirty ? 1 : 2);
+         else if (cb_mode >= 1 && !cmd->state.transfer_ccu_dirty)
+            src_tmode = 1;
+         int dst_tmode = (cb_mode >= 1) ? 1 : 0;
+         if (dst_tmode == 1 && (barrier->dstAccessMask & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)))
+            cmd->state.pending_r2d_inval = true;
          src_flags |= vk2tu_access(barrier->srcAccessMask, src_access_mask2,
                                    sanitized_src_stage, false, gmem,
-                                   cmd->device->vk.enabled_features.sparseResidencyAliased);
+                                   tu_device_has_sparse_aliasing(cmd->device),
+                                   src_tmode);
          dst_flags |= vk2tu_access(barrier->dstAccessMask, dst_access_mask2,
                                    sanitized_dst_stage, false, gmem,
-                                   cmd->device->vk.enabled_features.sparseResidencyAliased);
+                                   tu_device_has_sparse_aliasing(cmd->device),
+                                   dst_tmode);
          srcStage |= sanitized_src_stage;
          dstStage |= sanitized_dst_stage;
       }
@@ -10763,12 +16598,21 @@ tu_barrier(struct tu_cmd_buffer *cmd,
             dst_access_mask2 = access3->dstAccessMask3;
          }
 
+         int cb_mode = cmd->state.pass ? 0 : pons_cs_copy_buf_mode();
+         int src_tmode = 0;
+         if (cb_mode >= 3)
+            src_tmode = cmd->state.buf_transfer_ccu_dirty ? 0 : (cmd->state.cs_buf_uche_dirty ? 1 : 2);
+         else if (cb_mode >= 1 && !cmd->state.buf_transfer_ccu_dirty)
+            src_tmode = 1;
+         int dst_tmode = (cb_mode >= 1) ? 1 : 0;
+         if (dst_tmode == 1 && (barrier->dstAccessMask & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)))
+            cmd->state.pending_r2d_inval = true;
          src_flags |= vk2tu_access(barrier->srcAccessMask, src_access_mask2,
                                    sanitized_src_stage, false, gmem,
-                                   sparse_aliasing);
+                                   sparse_aliasing, src_tmode);
          dst_flags |= vk2tu_access(barrier->dstAccessMask, dst_access_mask2,
                                    sanitized_dst_stage, false, gmem,
-                                   sparse_aliasing);
+                                   sparse_aliasing, dst_tmode);
          srcStage |= sanitized_src_stage;
          dstStage |= sanitized_dst_stage;
       }
@@ -10782,8 +16626,14 @@ tu_barrier(struct tu_cmd_buffer *cmd,
 
          bool sparse_aliasing =
             image->vk.create_flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
-         if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
-             old_layout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+         static int s_no_undef_incoh = -1;
+         if (__builtin_expect(s_no_undef_incoh < 0, 0)) {
+            const char *uv = getenv("TU_NO_UNDEF_INCOH");
+            s_no_undef_incoh = (uv && uv[0] == '1') ? 1 : 0;
+         }
+         if (!s_no_undef_incoh &&
+             (old_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+              old_layout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)) {
             /* The underlying memory for this image may have been used earlier
              * within the same queue submission for a different image, which
              * means that there may be old, stale cache entries which are in the
@@ -10810,12 +16660,21 @@ tu_barrier(struct tu_cmd_buffer *cmd,
             dst_access_mask2 = access3->dstAccessMask3;
          }
 
+         int cb_mode = cmd->state.pass ? 0 : pons_cs_copy_buf_mode();
+         int src_tmode = 0;
+         if (cb_mode >= 3)
+            src_tmode = cmd->state.transfer_ccu_dirty ? 0 : 2;
+         else if (cb_mode >= 2 && !cmd->state.transfer_ccu_dirty)
+            src_tmode = 1;
+         int dst_tmode = (cb_mode >= 2) ? 1 : 0;
+         if (dst_tmode == 1 && (barrier->dstAccessMask & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)))
+            cmd->state.pending_r2d_inval = true;
          src_flags |= vk2tu_access(barrier->srcAccessMask, src_access_mask2,
                                    sanitized_src_stage, true, gmem,
-                                   sparse_aliasing);
+                                   sparse_aliasing, src_tmode);
          dst_flags |= vk2tu_access(barrier->dstAccessMask, dst_access_mask2,
                                    sanitized_dst_stage, true, gmem,
-                                   sparse_aliasing);
+                                   sparse_aliasing, dst_tmode);
          srcStage |= sanitized_src_stage;
          dstStage |= sanitized_dst_stage;
       }
@@ -10866,7 +16725,7 @@ tu_barrier(struct tu_cmd_buffer *cmd,
     * INPUT_ATTACHMENT_READ_BIT refer to read-only input attachments.
     */
    if (!cmd->state.pass && (dst_flags & TU_ACCESS_UCHE_READ_GMEM)) {
-      if (cmd->device->vk.enabled_features.sparseResidencyAliased)
+      if (tu_device_has_sparse_aliasing(cmd->device))
          dst_flags |= TU_ACCESS_UCHE_INCOHERENT_READ;
       else
          dst_flags |= TU_ACCESS_UCHE_READ;
@@ -10887,7 +16746,13 @@ tu_barrier(struct tu_cmd_buffer *cmd,
     * we can't use that to insert the flush. Instead we use the shader source
     * stage.
     */
+   static int s_no_ubwc_q = -1;
+   if (__builtin_expect(s_no_ubwc_q < 0, 0)) {
+      const char *qv = getenv("TU_NO_UBWC_QUIRK");
+      s_no_ubwc_q = (qv && qv[0] == '1') ? 1 : 0;
+   }
    if (cmd->device->physical_device->info->props.ubwc_coherency_quirk &&
+       !(s_no_ubwc_q && cmd->device->physical_device->info->chip >= 8) &&
        (srcStage &
         (VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
          VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
@@ -10911,6 +16776,7 @@ tu_barrier(struct tu_cmd_buffer *cmd,
       enum tu_stage dst_stage = vk2tu_dst_stage(cmd->device, dstStage);
       TU_CALLX(cmd->device, tu_flush_for_stage)(cache, src_stage, dst_stage,
                                                 by_region);
+      pons_bt_record(srcStage, dstStage, (uint32_t)src_flags, (uint32_t)dst_flags, (uint32_t)cache->flush_bits, cmd->state.pass != NULL, gmem);
    }
 }
 
@@ -10920,6 +16786,9 @@ tu_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd_buffer, commandBuffer);
 
+   if (__builtin_expect(pons_lpac_log_enabled() || (cmd_buffer->pons_c1.armed && !cmd_buffer->pons_c1.decided) ||
+                        (cmd_buffer->pons_c2.armed && !cmd_buffer->pons_c2.decided), 0))   /* PONS v127 C2 */
+      pons_lpac_trace(cmd_buffer, pons_barrier_tag(pDependencyInfo));
    tu_barrier(cmd_buffer, 1, pDependencyInfo, false);
 }
 
@@ -10971,6 +16840,7 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
                                    const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
 
    cmd->state.predication_active = true;
 
@@ -11098,6 +16968,7 @@ tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
 {
    /* Almost the same as tu_write_event, but also allowed in renderpass */
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
 
    uint64_t va = vk_buffer_address(&buffer->vk, dstOffset);
@@ -11194,3 +17065,939 @@ tu_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
    TU_CALLX(cmd->device, tu_flush_for_access)(cache, TU_ACCESS_CP_WRITE,
                                               static_cast<enum tu_cmd_access_mask>(0));
 }
+
+/* ==== PONS v122 C1: G2 check (TU_FUSE_CAS=9) ===============================
+ * The real frame keeps the original path (CAS dispatch + original tonemap).
+ * Every TU_FUSE_CAS_G2_EVERY tonemap passes (default 30), right after the
+ * tonemap pass, the same secondary is executed twice more into two linear,
+ * host-visible RGBA8 scratch images: once with the ORIG region, once with the
+ * FUSED region (variant TU_FUSE_CAS_G2_VARIANT, default 2).  When the GPU
+ * has written a marker, the CPU compares both images byte-exactly at the next
+ * CAS dispatch and prints one line.  (The comparison runs on the CPU instead of
+ * a compute pass: no extra internal pipeline, same result.)
+ * PONS v126: each line names the layout kind and (set, desc) of u0 of the
+ * sampled secondary; the first TU_FUSE_CAS_G2_FIRST (3) passes of every new
+ * (layout, set, desc) are sampled regardless of the period.
+ */
+static struct {
+   std::mutex mtx;
+   bool ready, init_failed;
+   uint32_t W, H;
+   VkImage img[2];
+   VkDeviceMemory mem[2];
+   VkImageView view[2];
+   uint8_t *map[2];
+   VkDeviceSize off[2], pitch[2];
+   struct tu_bo *done_bo;
+   uint32_t pending, next_id, every, since;
+   uint64_t pending_age;
+   uint64_t samples, bad_samples;
+   struct tu_device *dev;
+   /* PONS v126: per key (layout kind << 24 | set << 16 | desc) stats; the
+    * first TU_FUSE_CAS_G2_FIRST (3) passes of each new key are sampled
+    * regardless of the period, so a short-lived GPL fast-link variant is
+    * checked too */
+   uint32_t first, nkeys, pending_key, pending_k;
+   uint32_t keys[8], key_taken[8], key_samples[8], key_bad[8];
+} s_g2;
+
+static bool
+pons_c1_g2_want(uint32_t *sample, uint32_t key)
+{
+   std::lock_guard<std::mutex> g(s_g2.mtx);
+   if (!s_g2.every) {
+      const char *e = getenv("TU_FUSE_CAS_G2_EVERY");
+      int v = e ? atoi(e) : 30;
+      s_g2.every = v > 0 ? (uint32_t) v : 30;
+      s_g2.since = s_g2.every;   /* first eligible pass is sampled */
+      const char *f = getenv("TU_FUSE_CAS_G2_FIRST");
+      int n = f ? atoi(f) : 3;
+      s_g2.first = n > 0 ? (uint32_t) n : 0;
+   }
+   if (s_g2.init_failed)
+      return false;
+   if (s_g2.pending) {
+      if (++s_g2.pending_age > 600) {   /* never submitted? give up on it */
+         fprintf(stderr, "[TU_FUSE_CAS G2] sample %u never completed, dropped\n",
+                 s_g2.pending);
+         s_g2.pending = 0;
+      }
+      return false;
+   }
+   uint32_t k = 0;
+   while (k < s_g2.nkeys && s_g2.keys[k] != key)
+      k++;
+   if (k == s_g2.nkeys && k < ARRAY_SIZE(s_g2.keys)) {
+      s_g2.keys[k] = key;
+      s_g2.nkeys++;
+   }
+   const bool known = k < s_g2.nkeys;
+   const bool first = known && s_g2.key_taken[k] < s_g2.first;
+   if (++s_g2.since < s_g2.every && !first)
+      return false;
+   s_g2.since = 0;
+   if (known)
+      s_g2.key_taken[k]++;
+   s_g2.pending_key = key;
+   s_g2.pending_k = known ? k : UINT32_MAX;
+   s_g2.pending = ++s_g2.next_id;
+   s_g2.pending_age = 0;
+   *sample = s_g2.pending;
+   return true;
+}
+
+/* PONS v127: a linear, host-visible (cached when possible), mapped 2D
+ * colour scratch image + view; shared by the C1 and C2 G2 checks. */
+static bool
+pons_fuse_scratch_image(struct tu_device *dev, uint32_t W, uint32_t H, VkFormat fmt,
+                        VkImage *img, VkDeviceMemory *mem, VkImageView *view,
+                        uint8_t **map, VkDeviceSize *off, VkDeviceSize *pitch)
+{
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkImageCreateInfo ci = {};
+   ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+   ci.imageType = VK_IMAGE_TYPE_2D;
+   ci.format = fmt;
+   ci.extent = { W, H, 1 };
+   ci.mipLevels = 1;
+   ci.arrayLayers = 1;
+   ci.samples = VK_SAMPLE_COUNT_1_BIT;
+   ci.tiling = VK_IMAGE_TILING_LINEAR;
+   ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   if (d->CreateImage(dh, &ci, NULL, img) != VK_SUCCESS)
+      return false;
+   VkMemoryRequirements mr;
+   d->GetImageMemoryRequirements(dh, *img, &mr);
+   int type = -1;
+   for (uint32_t i = 0; i < dev->physical_device->memory.type_count; i++) {
+      if (!(mr.memoryTypeBits & (1u << i)))
+         continue;
+      VkMemoryPropertyFlags f = dev->physical_device->memory.types[i];
+      if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         continue;
+      if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
+         type = (int) i;
+         break;
+      }
+      if (type < 0)
+         type = (int) i;
+   }
+   if (type < 0)
+      return false;
+   VkMemoryAllocateInfo ai = {};
+   ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+   ai.allocationSize = mr.size;
+   ai.memoryTypeIndex = (uint32_t) type;
+   if (d->AllocateMemory(dh, &ai, NULL, mem) != VK_SUCCESS)
+      return false;
+   if (d->BindImageMemory(dh, *img, *mem, 0) != VK_SUCCESS)
+      return false;
+   void *p = NULL;
+   if (d->MapMemory(dh, *mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)
+      return false;
+   *map = (uint8_t *) p;
+   VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+   VkSubresourceLayout lay;
+   d->GetImageSubresourceLayout(dh, *img, &sub, &lay);
+   *off = lay.offset;
+   *pitch = lay.rowPitch;
+   VkImageViewCreateInfo vi = {};
+   vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+   vi.image = *img;
+   vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+   vi.format = fmt;
+   vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+   return d->CreateImageView(dh, &vi, NULL, view) == VK_SUCCESS;
+}
+
+/* s_g2.mtx held */
+static bool
+pons_c1_g2_init_locked(struct tu_device *dev, uint32_t W, uint32_t H)
+{
+   if (s_g2.ready)
+      return s_g2.W == W && s_g2.H == H;
+   if (s_g2.init_failed)
+      return false;
+   s_g2.init_failed = true;   /* until proven otherwise */
+   for (unsigned k = 0; k < 2; k++) {
+      if (!pons_fuse_scratch_image(dev, W, H, VK_FORMAT_R8G8B8A8_UNORM, &s_g2.img[k],
+                                   &s_g2.mem[k], &s_g2.view[k], &s_g2.map[k],
+                                   &s_g2.off[k], &s_g2.pitch[k]))
+         return false;
+   }
+   if (tu_bo_init_new(dev, NULL, &s_g2.done_bo, 4096, TU_BO_ALLOC_NO_FLAGS,
+                      "pons_c1_g2") != VK_SUCCESS)
+      return false;
+   if (tu_bo_map(dev, s_g2.done_bo, NULL) != VK_SUCCESS)
+      return false;
+   *(volatile uint32_t *) s_g2.done_bo->map = 0;
+   s_g2.W = W;
+   s_g2.H = H;
+   s_g2.dev = dev;
+   s_g2.ready = true;
+   s_g2.init_failed = false;
+   fprintf(stderr, "[TU_FUSE_CAS G2] scratch images %ux%u ready (pitch %llu)\n",
+           W, H, (unsigned long long) s_g2.pitch[0]);
+   return true;
+}
+
+static void
+pons_c1_g2_poll(struct tu_device *dev)
+{
+   std::lock_guard<std::mutex> g(s_g2.mtx);
+   if (!s_g2.pending || !s_g2.ready || s_g2.dev != dev)
+      return;
+   uint32_t done = *(volatile uint32_t *) s_g2.done_bo->map;
+   if (done != s_g2.pending)
+      return;
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkMappedMemoryRange r[2] = {};
+   for (unsigned k = 0; k < 2; k++) {
+      r[k].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+      r[k].memory = s_g2.mem[k];
+      r[k].size = VK_WHOLE_SIZE;
+   }
+   d->InvalidateMappedMemoryRanges(dh, 2, r);
+   const uint32_t W = s_g2.W, H = s_g2.H;
+   uint64_t bad = 0, nonzero = 0;
+   uint32_t maxd = 0, fo = 0, ff = 0;
+   int fx = -1, fy = -1;
+   for (uint32_t y = 0; y < H; y++) {
+      const uint32_t *a = (const uint32_t *) (s_g2.map[0] + s_g2.off[0] + y * s_g2.pitch[0]);
+      const uint32_t *b = (const uint32_t *) (s_g2.map[1] + s_g2.off[1] + y * s_g2.pitch[1]);
+      if ((y & 7) == 0) {
+         for (uint32_t x = 0; x < W; x += 8)
+            nonzero += a[x] != 0;
+      }
+      if (!memcmp(a, b, W * 4))
+         continue;
+      for (uint32_t x = 0; x < W; x++) {
+         if (a[x] == b[x])
+            continue;
+         if (!bad) {
+            fx = (int) x;
+            fy = (int) y;
+            fo = a[x];
+            ff = b[x];
+         }
+         bad++;
+         for (unsigned c = 0; c < 4; c++) {
+            int da = (int) ((a[x] >> (8 * c)) & 0xff) - (int) ((b[x] >> (8 * c)) & 0xff);
+            uint32_t ad = (uint32_t) (da < 0 ? -da : da);
+            if (ad > maxd)
+               maxd = ad;
+         }
+      }
+   }
+   s_g2.samples++;
+   if (bad)
+      s_g2.bad_samples++;
+   uint32_t ks = 0, kb = 0;
+   if (s_g2.pending_k < s_g2.nkeys) {
+      if (bad)
+         s_g2.key_bad[s_g2.pending_k]++;
+      ks = ++s_g2.key_samples[s_g2.pending_k];
+      kb = s_g2.key_bad[s_g2.pending_k];
+   }
+   const uint32_t key = s_g2.pending_key;
+   fprintf(stderr, "[TU_FUSE_CAS G2] sample=%u variant=%d layout=%s set=%u desc=%u "
+           "mismatched_px=%llu/%llu "
+           "max_channel_diff=%u first=(%d,%d) orig=%08x fused=%08x "
+           "orig_nonzero_1of64=%llu | key_samples=%u key_bad=%u samples=%llu "
+           "bad_samples=%llu %s\n",
+           s_g2.pending, pons_c1_variant_wanted(),
+           (key >> 24) ? "independent" : "merged", (key >> 16) & 0xffu, key & 0xffffu,
+           (unsigned long long) bad,
+           (unsigned long long) W * H, maxd, fx, fy, fo, ff,
+           (unsigned long long) nonzero, ks, kb, (unsigned long long) s_g2.samples,
+           (unsigned long long) s_g2.bad_samples, bad ? "MISMATCH" : "EXACT");
+   s_g2.pending = 0;
+}
+
+template <chip CHIP>
+static void
+pons_c1_g2_after_rp_impl(struct tu_cmd_buffer *cmd)
+{
+   struct tu_cmd_buffer *sec = cmd->pons_c1.g2_sec;
+   const uint32_t sample = cmd->pons_c1.g2_sample;
+   const uint32_t W = cmd->pons_c1.W, H = cmd->pons_c1.H;
+   cmd->pons_c1.g2_sec = NULL;
+   VkImageView views[2];
+   uint64_t done_iova;
+   {
+      std::lock_guard<std::mutex> g(s_g2.mtx);
+      if (!pons_c1_g2_init_locked(cmd->device, W, H)) {
+         fprintf(stderr, "[TU_FUSE_CAS G2] scratch image setup failed, G2 disabled\n");
+         s_g2.init_failed = true;
+         s_g2.pending = 0;
+         return;
+      }
+      views[0] = s_g2.view[0];
+      views[1] = s_g2.view[1];
+      done_iova = s_g2.done_bo->iova;
+   }
+   VkCommandBuffer h = tu_cmd_buffer_to_handle(cmd);
+   VkCommandBuffer sh = tu_cmd_buffer_to_handle(sec);
+   for (unsigned k = 0; k < 2; k++) {
+      VkRenderingAttachmentInfo att = {};
+      att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+      att.imageView = views[k];
+      att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      att.resolveMode = VK_RESOLVE_MODE_NONE;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      VkRenderingInfo ri = {};
+      ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+      ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      ri.renderArea = { { 0, 0 }, { W, H } };
+      ri.layerCount = 1;
+      ri.colorAttachmentCount = 1;
+      ri.pColorAttachments = &att;
+      cmd->pons_c1.force = k == 0 ? 1 : 2;
+      tu_CmdBeginRendering<CHIP>(h, &ri);
+      tu_CmdExecuteCommands(h, 1, &sh);
+      tu_CmdEndRendering2EXT(h, NULL);
+   }
+   cmd->pons_c1.force = 0;
+
+   VkMemoryBarrier2 mb = {};
+   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   VkDependencyInfo di = {};
+   di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+   di.memoryBarrierCount = 1;
+   di.pMemoryBarriers = &mb;
+   tu_CmdPipelineBarrier2(h, &di);
+   tu_emit_cache_flush<CHIP>(cmd);
+   struct tu_cs *cs = &cmd->cs;
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+   tu_cs_emit_qw(cs, done_iova);
+   tu_cs_emit(cs, sample);
+}
+
+void
+pons_c1_g2_after_rp(struct tu_cmd_buffer *cmd)
+{
+   TU_CALLX(cmd->device, pons_c1_g2_after_rp_impl)(cmd);
+}
+/* ==== end PONS v122 C1 (G2) =============================================== */
+#include "util/format_r11g11b10f.h"   /* PONS v127 C2 G2: uf11/uf10 decode */
+
+/* ==== PONS v127 C2: G2 check (TU_FUSE_BLOOM=9) =============================
+ * The real frame keeps the original path (producer draw + original
+ * consumer).  Every TU_FUSE_BLOOM_G2_EVERY consumer passes (default 30; the
+ * first TU_FUSE_BLOOM_G2_FIRST (3) passes of every new (layout, set, desc)
+ * always), right after the consumer pass, its secondary is executed again
+ * into linear, host-visible B10G11R11 scratch images: ORIG -> A, FUSED -> B
+ * and, when built (TU_FUSE_BLOOM_G2_PROBE, default 1), PROBE -> D.  At the
+ * next producer the CPU compares A and B byte-exactly (end to end: inline
+ * bloom + quantiser + composite + RB) and decodes D: per channel 0 when the
+ * emulated B10G11R11 value equals the texel the RB wrote for the producer,
+ * else the signed ulp distance (quantiser + producer slice only).  PONS
+ * v127d: D also says, per channel, whether the other rounding direction
+ * (rb ^ 1) would give the texel (alt_px / alt_bad), and a sample whose ORIG
+ * render is all zero is EMPTY (no evidence; not counted).
+ */
+static struct {
+   std::mutex mtx;
+   bool ready, init_failed, pending_probe;
+   bool pending_mb;                 /* PONS v130 C2b: an MB sample (orig vs bloom+MB) */
+   uint32_t W, H;
+   VkImage img[3];
+   VkDeviceMemory mem[3];
+   VkImageView view[3];
+   uint8_t *map[3];
+   VkDeviceSize off[3], pitch[3];
+   struct tu_bo *done_bo;
+   uint32_t pending, next_id, every, since, first;
+   uint64_t pending_age, samples, bad_samples, probe_bad;
+   struct tu_device *dev;
+   uint32_t nkeys, pending_key, pending_k;
+   uint32_t keys[8], key_taken[8], key_samples[8], key_bad[8];
+   uint32_t key_empty[8];           /* PONS v127d: EMPTY samples per key */
+   uint64_t empty_samples;
+} s_g2b;
+
+static bool
+pons_c2_g2_want(uint32_t *sample, uint32_t key)
+{
+   std::lock_guard<std::mutex> g(s_g2b.mtx);
+   if (!s_g2b.every) {
+      /* PONS v130 C2b: TU_FUSE_MB=9 takes TU_FUSE_MB_G2_EVERY / _FIRST */
+      const bool mbg = pons_c2b_mode() == 9;
+      const char *e = mbg && getenv("TU_FUSE_MB_G2_EVERY") ? getenv("TU_FUSE_MB_G2_EVERY")
+                                                           : getenv("TU_FUSE_BLOOM_G2_EVERY");
+      int v = e ? atoi(e) : 30;
+      s_g2b.every = v > 0 ? (uint32_t) v : 30;
+      s_g2b.since = s_g2b.every;   /* first eligible pass is sampled */
+      const char *f = mbg && getenv("TU_FUSE_MB_G2_FIRST") ? getenv("TU_FUSE_MB_G2_FIRST")
+                                                           : getenv("TU_FUSE_BLOOM_G2_FIRST");
+      int n = f ? atoi(f) : 3;
+      s_g2b.first = n > 0 ? (uint32_t) n : 0;
+   }
+   if (s_g2b.init_failed)
+      return false;
+   if (s_g2b.pending) {
+      if (++s_g2b.pending_age > 600) {   /* never submitted? give up on it */
+         fprintf(stderr, "[TU_FUSE_BLOOM G2] sample %u never completed, dropped\n",
+                 s_g2b.pending);
+         s_g2b.pending = 0;
+      }
+      return false;
+   }
+   uint32_t k = 0;
+   while (k < s_g2b.nkeys && s_g2b.keys[k] != key)
+      k++;
+   if (k == s_g2b.nkeys && k < ARRAY_SIZE(s_g2b.keys)) {
+      s_g2b.keys[k] = key;
+      s_g2b.nkeys++;
+   }
+   const bool known = k < s_g2b.nkeys;
+   const bool first = known && s_g2b.key_taken[k] < s_g2b.first;
+   if (++s_g2b.since < s_g2b.every && !first)
+      return false;
+   s_g2b.since = 0;
+   if (known)
+      s_g2b.key_taken[k]++;
+   s_g2b.pending_key = key;
+   s_g2b.pending_k = known ? k : UINT32_MAX;
+   s_g2b.pending = ++s_g2b.next_id;
+   s_g2b.pending_age = 0;
+   *sample = s_g2b.pending;
+   return true;
+}
+
+/* s_g2b.mtx held */
+static bool
+pons_c2_g2_init_locked(struct tu_device *dev, uint32_t W, uint32_t H)
+{
+   if (s_g2b.ready)
+      return s_g2b.W == W && s_g2b.H == H;
+   if (s_g2b.init_failed)
+      return false;
+   s_g2b.init_failed = true;   /* until proven otherwise */
+   for (unsigned k = 0; k < 3; k++) {
+      if (!pons_fuse_scratch_image(dev, W, H, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                                   &s_g2b.img[k], &s_g2b.mem[k], &s_g2b.view[k],
+                                   &s_g2b.map[k], &s_g2b.off[k], &s_g2b.pitch[k]))
+         return false;
+   }
+   if (tu_bo_init_new(dev, NULL, &s_g2b.done_bo, 4096, TU_BO_ALLOC_NO_FLAGS,
+                      "pons_c2_g2") != VK_SUCCESS)
+      return false;
+   if (tu_bo_map(dev, s_g2b.done_bo, NULL) != VK_SUCCESS)
+      return false;
+   *(volatile uint32_t *) s_g2b.done_bo->map = 0;
+   s_g2b.W = W;
+   s_g2b.H = H;
+   s_g2b.dev = dev;
+   s_g2b.ready = true;
+   s_g2b.init_failed = false;
+   fprintf(stderr, "[TU_FUSE_BLOOM G2] scratch images %ux%u B10G11R11 ready (pitch %llu)\n",
+           W, H, (unsigned long long) s_g2b.pitch[0]);
+   return true;
+}
+
+/* pattern of channel c (0: R 11 bit, 1: G 11 bit, 2: B 10 bit) of a texel */
+static inline uint32_t
+pons_c2_chan(uint32_t px, unsigned c)
+{
+   return c == 0 ? (px & 0x7ff) : c == 1 ? ((px >> 11) & 0x7ff) : (px >> 22);
+}
+
+static void
+pons_c2_g2_poll(struct tu_device *dev)
+{
+   std::lock_guard<std::mutex> g(s_g2b.mtx);
+   if (!s_g2b.pending || !s_g2b.ready || s_g2b.dev != dev)
+      return;
+   uint32_t done = *(volatile uint32_t *) s_g2b.done_bo->map;
+   if (done != s_g2b.pending)
+      return;
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkMappedMemoryRange r[3] = {};
+   for (unsigned k = 0; k < 3; k++) {
+      r[k].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+      r[k].memory = s_g2b.mem[k];
+      r[k].size = VK_WHOLE_SIZE;
+   }
+   d->InvalidateMappedMemoryRanges(dh, 3, r);
+   const uint32_t W = s_g2b.W, H = s_g2b.H;
+   const bool probe = s_g2b.pending_probe;
+   uint64_t bad = 0, nonzero = 0, pbad = 0;
+   uint32_t up[3] = {}, down[3] = {}, maxd[3] = {};
+   uint32_t pup[3] = {}, pdown[3] = {}, pmax[3] = {};
+   uint64_t apx = 0;                /* PONS v127d: px where rb ^ 1 misses too */
+   uint32_t abad[3] = {};
+   uint32_t fo = 0, ff = 0, po = 0;
+   int fx = -1, fy = -1, px = -1, py = -1;
+   for (uint32_t y = 0; y < H; y++) {
+      const uint32_t *a = (const uint32_t *) (s_g2b.map[0] + s_g2b.off[0] + y * s_g2b.pitch[0]);
+      const uint32_t *b = (const uint32_t *) (s_g2b.map[1] + s_g2b.off[1] + y * s_g2b.pitch[1]);
+      const uint32_t *p = (const uint32_t *) (s_g2b.map[2] + s_g2b.off[2] + y * s_g2b.pitch[2]);
+      if ((y & 7) == 0) {
+         for (uint32_t x = 0; x < W; x += 8)
+            nonzero += a[x] != 0;
+      }
+      if (memcmp(a, b, W * 4)) {
+         for (uint32_t x = 0; x < W; x++) {
+            if (a[x] == b[x])
+               continue;
+            if (!bad) {
+               fx = (int) x;
+               fy = (int) y;
+               fo = a[x];
+               ff = b[x];
+            }
+            bad++;
+            for (unsigned c = 0; c < 3; c++) {
+               const int dd = (int) pons_c2_chan(b[x], c) - (int) pons_c2_chan(a[x], c);
+               if (dd > 0)
+                  up[c]++;
+               else if (dd < 0)
+                  down[c]++;
+               const uint32_t ad = (uint32_t) (dd < 0 ? -dd : dd);
+               if (ad > maxd[c])
+                  maxd[c] = ad;
+            }
+         }
+      }
+      if (!probe)
+         continue;
+      for (uint32_t x = 0; x < W; x++) {
+         if (!p[x])
+            continue;
+         bool any = false, aany = false;
+         for (unsigned c = 0; c < 3; c++) {
+            const uint32_t pat = pons_c2_chan(p[x], c);
+            const float fv = c < 2 ? uf11_to_f32((uint16_t) pat) : uf10_to_f32((uint16_t) pat);
+            const uint32_t e = (fv >= 0.0f && fv < 64.0f) ? (uint32_t) fv : 63u;
+            /* PONS v127d: d (0 equal, 1..15 above, 16 + n below) | 32 (alt) */
+            if (e & 32) {
+               abad[c]++;
+               aany = true;
+            }
+            const uint32_t dc = e & 31;
+            if (!dc)
+               continue;
+            any = true;
+            const uint32_t n = dc < 16 ? dc : dc - 16;
+            if (dc < 16)
+               pup[c]++;
+            else
+               pdown[c]++;
+            if (n > pmax[c])
+               pmax[c] = n;
+         }
+         apx += aany ? 1 : 0;
+         if (any) {
+            if (!pbad) {
+               px = (int) x;
+               py = (int) y;
+               po = p[x];
+            }
+            pbad++;
+         }
+      }
+   }
+   /* PONS v127d: an all-zero ORIG render (1 of 64 px) is no evidence (the
+    * v127c GPL samples were black loading frames): EMPTY, not counted, and
+    * its key gets its G2_FIRST slot back (at most 64 times) */
+   const bool empty = nonzero == 0;
+   uint32_t ks = 0, kb = 0;
+   if (empty) {
+      s_g2b.empty_samples++;
+      if (s_g2b.pending_k < s_g2b.nkeys) {
+         if (s_g2b.key_taken[s_g2b.pending_k] > 0 && s_g2b.key_empty[s_g2b.pending_k] < 64) {
+            s_g2b.key_taken[s_g2b.pending_k]--;
+            s_g2b.key_empty[s_g2b.pending_k]++;
+         }
+         ks = s_g2b.key_samples[s_g2b.pending_k];
+         kb = s_g2b.key_bad[s_g2b.pending_k];
+      }
+   } else {
+      s_g2b.samples++;
+      if (bad)
+         s_g2b.bad_samples++;
+      if (pbad)
+         s_g2b.probe_bad++;
+      if (s_g2b.pending_k < s_g2b.nkeys) {
+         if (bad)
+            s_g2b.key_bad[s_g2b.pending_k]++;
+         ks = ++s_g2b.key_samples[s_g2b.pending_k];
+         kb = s_g2b.key_bad[s_g2b.pending_k];
+      }
+   }
+   const uint32_t key = s_g2b.pending_key;
+   fprintf(stderr, "[%s] sample=%u rb=%u layout=%s set=%u desc=%u "
+           "prod_layout=%s prod_sets=0x%x "
+           "mismatched_px=%llu/%llu ulp_up(r,g,b)=%u,%u,%u ulp_down=%u,%u,%u "
+           "max_ulp=%u,%u,%u first=(%d,%d) orig=%08x fused=%08x | probe=%s "
+           "px=%llu q_above=%u,%u,%u q_below=%u,%u,%u max=%u,%u,%u pfirst=(%d,%d) "
+           "penc=%08x alt_rb=%u alt_px=%llu alt_bad(r,g,b)=%u,%u,%u | "
+           "orig_nonzero_1of64=%llu key_samples=%u key_bad=%u "
+           "samples=%llu bad_samples=%llu probe_bad=%llu empty=%llu %s\n",
+           s_g2b.pending_mb ? "TU_FUSE_MB G2 bloom+MB#2" : "TU_FUSE_BLOOM G2",   /* v130 */
+           s_g2b.pending, pons_c2_rb(), (key >> 31) ? "independent" : "merged",
+           (key >> 16) & 7u, key & 0xffffu, ((key >> 30) & 1u) ? "independent" : "merged",
+           (key >> 19) & 0xffu, (unsigned long long) bad,
+           (unsigned long long) W * H, up[0], up[1], up[2], down[0], down[1], down[2],
+           maxd[0], maxd[1], maxd[2], fx, fy, fo, ff, probe ? "on" : "off",
+           (unsigned long long) pbad, pup[0], pup[1], pup[2], pdown[0], pdown[1],
+           pdown[2], pmax[0], pmax[1], pmax[2], px, py, po, pons_c2_rb() ^ 1u,
+           (unsigned long long) apx, abad[0], abad[1], abad[2],
+           (unsigned long long) nonzero, ks, kb, (unsigned long long) s_g2b.samples,
+           (unsigned long long) s_g2b.bad_samples, (unsigned long long) s_g2b.probe_bad,
+           (unsigned long long) s_g2b.empty_samples,
+           empty ? "EMPTY" : bad ? "MISMATCH" : (pbad ? "EXACT (probe mismatch)" : "EXACT"));
+   s_g2b.pending = 0;
+}
+
+template <chip CHIP>
+static void
+pons_c2_g2_after_rp_impl(struct tu_cmd_buffer *cmd)
+{
+   struct tu_cmd_buffer *sec = cmd->pons_c2.g2_sec;
+   const uint32_t sample = cmd->pons_c2.g2_sample;
+   const uint32_t W = cmd->pons_c2.W, H = cmd->pons_c2.H;
+   cmd->pons_c2.g2_sec = NULL;
+   /* PONS v130 C2b: an MB consumer under TU_FUSE_MB=9 replays ORIG, FUSED_MB
+    * (bloom + MB fused) and PROBE_MB (MB probe) instead */
+   const bool mbs = pons_c2b_mode() == 9 && sec->pons_c2b.cons_mb;
+   const unsigned nk = mbs ? (sec->pons_c2b.mb_probe ? 3 : 2) : (sec->pons_c2.has_probe ? 3 : 2);
+   VkImageView views[3];
+   uint64_t done_iova;
+   {
+      std::lock_guard<std::mutex> g(s_g2b.mtx);
+      if (!pons_c2_g2_init_locked(cmd->device, W, H)) {
+         fprintf(stderr, "[TU_FUSE_BLOOM G2] scratch image setup failed, G2 disabled\n");
+         s_g2b.init_failed = true;
+         s_g2b.pending = 0;
+         return;
+      }
+      for (unsigned k = 0; k < 3; k++)
+         views[k] = s_g2b.view[k];
+      done_iova = s_g2b.done_bo->iova;
+      s_g2b.pending_probe = nk == 3;
+      s_g2b.pending_mb = mbs;
+   }
+   VkCommandBuffer h = tu_cmd_buffer_to_handle(cmd);
+   VkCommandBuffer sh = tu_cmd_buffer_to_handle(sec);
+   for (unsigned k = 0; k < nk; k++) {
+      VkRenderingAttachmentInfo att = {};
+      att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+      att.imageView = views[k];
+      att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      att.resolveMode = VK_RESOLVE_MODE_NONE;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      VkRenderingInfo ri = {};
+      ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+      ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      ri.renderArea = { { 0, 0 }, { W, H } };
+      ri.layerCount = 1;
+      ri.colorAttachmentCount = 1;
+      ri.pColorAttachments = &att;
+      cmd->pons_c2.force = (uint8_t) (mbs && k ? k + 3 : k + 1);   /* v130 C2b: 1, 4, 5 */
+      tu_CmdBeginRendering<CHIP>(h, &ri);
+      tu_CmdExecuteCommands(h, 1, &sh);
+      tu_CmdEndRendering2EXT(h, NULL);
+   }
+   cmd->pons_c2.force = 0;
+
+   VkMemoryBarrier2 mb = {};
+   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   VkDependencyInfo di = {};
+   di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+   di.memoryBarrierCount = 1;
+   di.pMemoryBarriers = &mb;
+   tu_CmdPipelineBarrier2(h, &di);
+   tu_emit_cache_flush<CHIP>(cmd);
+   struct tu_cs *cs = &cmd->cs;
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+   tu_cs_emit_qw(cs, done_iova);
+   tu_cs_emit(cs, sample);
+}
+
+void
+pons_c2_g2_after_rp(struct tu_cmd_buffer *cmd)
+{
+   TU_CALLX(cmd->device, pons_c2_g2_after_rp_impl)(cmd);
+}
+/* ==== end PONS v127 C2 (G2) =============================================== */
+
+/* ==== PONS v128 C4: G2 check (TU_FUSE_COPY=9) ==============================
+ * The real frame keeps the original path (copy draw + original readers).
+ * Every TU_FUSE_COPY_G2_EVERY copies (default 30; the first
+ * TU_FUSE_COPY_G2_FIRST (3) of each kind always) one sample, alternately:
+ *  - kind copy: right after the copy pass, its secondary runs again into two
+ *    linear, host-visible B10G11R11 scratch images: as recorded (linear
+ *    sampler at the pixel centre) -> A, PROBE (the same draw with the sampler
+ *    set to nearest: the exact source texel) -> B.  A == B <=> the copy is
+ *    bit-exact (copy RT == source), which is all the redirect relies on.
+ *  - kind reader: right after the first reader pass with a 1 x B10G11R11 WxH
+ *    RT (SMAA neighbourhood b96dbac3), its secondary runs again ORIG -> A and
+ *    FUSED (reads the source) -> B: end-to-end check of the redirect.
+ * When the GPU has written a marker, the CPU compares A and B byte-exactly at
+ * the next copy and prints one line. */
+static struct {
+   std::mutex mtx;
+   bool ready, init_failed;
+   uint32_t W, H;
+   VkImage img[2];
+   VkDeviceMemory mem[2];
+   VkImageView view[2];
+   uint8_t *map[2];
+   VkDeviceSize off[2], pitch[2];
+   struct tu_bo *done_bo;
+   uint32_t pending, pending_kind, next_id, every, since, first, next_kind;
+   uint64_t pending_age;
+   uint32_t taken[3], samples[3], bad[3];
+   struct tu_device *dev;
+} s_g2c;
+
+static bool
+pons_c4_g2_want(uint32_t *sample, unsigned *kind, bool probe_ok)
+{
+   std::lock_guard<std::mutex> g(s_g2c.mtx);
+   if (!s_g2c.every) {
+      const char *e = getenv("TU_FUSE_COPY_G2_EVERY");
+      int v = e ? atoi(e) : 30;
+      s_g2c.every = v > 0 ? (uint32_t) v : 30;
+      s_g2c.since = s_g2c.every;   /* first eligible copy is sampled */
+      const char *f = getenv("TU_FUSE_COPY_G2_FIRST");
+      int n = f ? atoi(f) : 3;
+      s_g2c.first = n > 0 ? (uint32_t) n : 0;
+      s_g2c.next_kind = 1;
+   }
+   if (s_g2c.init_failed)
+      return false;
+   if (s_g2c.pending) {
+      if (++s_g2c.pending_age > 600) {   /* never submitted? give up on it */
+         fprintf(stderr, "[TU_FUSE_COPY G2] sample %u never completed, dropped\n",
+                 s_g2c.pending);
+         s_g2c.pending = 0;
+      }
+      return false;
+   }
+   unsigned k = s_g2c.next_kind == 2 || !probe_ok ? 2 : 1;
+   const bool first = s_g2c.taken[k] < s_g2c.first;
+   if (++s_g2c.since < s_g2c.every && !first)
+      return false;
+   s_g2c.since = 0;
+   s_g2c.taken[k]++;
+   s_g2c.next_kind = k == 1 ? 2 : 1;
+   s_g2c.pending = ++s_g2c.next_id;
+   s_g2c.pending_kind = k;
+   s_g2c.pending_age = 0;
+   *sample = s_g2c.pending;
+   *kind = k;
+   return true;
+}
+
+static void
+pons_c4_g2_drop(uint32_t sample, const char *why)
+{
+   std::lock_guard<std::mutex> g(s_g2c.mtx);
+   if (s_g2c.pending != sample)
+      return;
+   s_g2c.pending = 0;
+   if (pons_c4_log_on())
+      fprintf(stderr, "[TU_FUSE_COPY G2] sample %u dropped (%s)\n", sample, why);
+}
+
+/* s_g2c.mtx held */
+static bool
+pons_c4_g2_init_locked(struct tu_device *dev, uint32_t W, uint32_t H)
+{
+   if (s_g2c.ready)
+      return s_g2c.W == W && s_g2c.H == H;
+   if (s_g2c.init_failed)
+      return false;
+   s_g2c.init_failed = true;   /* until proven otherwise */
+   for (unsigned k = 0; k < 2; k++) {
+      if (!pons_fuse_scratch_image(dev, W, H, VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+                                   &s_g2c.img[k], &s_g2c.mem[k], &s_g2c.view[k],
+                                   &s_g2c.map[k], &s_g2c.off[k], &s_g2c.pitch[k]))
+         return false;
+   }
+   if (tu_bo_init_new(dev, NULL, &s_g2c.done_bo, 4096, TU_BO_ALLOC_NO_FLAGS,
+                      "pons_c4_g2") != VK_SUCCESS)
+      return false;
+   if (tu_bo_map(dev, s_g2c.done_bo, NULL) != VK_SUCCESS)
+      return false;
+   *(volatile uint32_t *) s_g2c.done_bo->map = 0;
+   s_g2c.W = W;
+   s_g2c.H = H;
+   s_g2c.dev = dev;
+   s_g2c.ready = true;
+   s_g2c.init_failed = false;
+   fprintf(stderr, "[TU_FUSE_COPY G2] scratch images %ux%u B10G11R11 ready (pitch %llu)\n",
+           W, H, (unsigned long long) s_g2c.pitch[0]);
+   return true;
+}
+
+static void
+pons_c4_g2_poll(struct tu_device *dev)
+{
+   std::lock_guard<std::mutex> g(s_g2c.mtx);
+   if (!s_g2c.pending || !s_g2c.ready || s_g2c.dev != dev)
+      return;
+   uint32_t done = *(volatile uint32_t *) s_g2c.done_bo->map;
+   if (done != s_g2c.pending)
+      return;
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkMappedMemoryRange r[2] = {};
+   for (unsigned k = 0; k < 2; k++) {
+      r[k].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+      r[k].memory = s_g2c.mem[k];
+      r[k].size = VK_WHOLE_SIZE;
+   }
+   d->InvalidateMappedMemoryRanges(dh, 2, r);
+   const uint32_t W = s_g2c.W, H = s_g2c.H;
+   uint64_t bad = 0, nonzero = 0;
+   uint32_t up[3] = {}, down[3] = {}, maxd[3] = {};
+   uint32_t fa = 0, fb = 0;
+   int fx = -1, fy = -1;
+   for (uint32_t y = 0; y < H; y++) {
+      const uint32_t *a = (const uint32_t *) (s_g2c.map[0] + s_g2c.off[0] + y * s_g2c.pitch[0]);
+      const uint32_t *b = (const uint32_t *) (s_g2c.map[1] + s_g2c.off[1] + y * s_g2c.pitch[1]);
+      if ((y & 7) == 0) {
+         for (uint32_t x = 0; x < W; x += 8)
+            nonzero += a[x] != 0;
+      }
+      if (!memcmp(a, b, W * 4))
+         continue;
+      for (uint32_t x = 0; x < W; x++) {
+         if (a[x] == b[x])
+            continue;
+         if (!bad) {
+            fx = (int) x;
+            fy = (int) y;
+            fa = a[x];
+            fb = b[x];
+         }
+         bad++;
+         for (unsigned c = 0; c < 3; c++) {
+            const int dd = (int) pons_c2_chan(b[x], c) - (int) pons_c2_chan(a[x], c);
+            if (dd > 0)
+               up[c]++;
+            else if (dd < 0)
+               down[c]++;
+            const uint32_t ad = (uint32_t) (dd < 0 ? -dd : dd);
+            if (ad > maxd[c])
+               maxd[c] = ad;
+         }
+      }
+   }
+   const unsigned k = s_g2c.pending_kind == 1 ? 1 : 2;
+   s_g2c.samples[k]++;
+   if (bad)
+      s_g2c.bad[k]++;
+   fprintf(stderr, "[TU_FUSE_COPY G2] sample=%u kind=%s mismatched_px=%llu/%llu "
+           "ulp_up(r,g,b)=%u,%u,%u ulp_down=%u,%u,%u max_ulp=%u,%u,%u first=(%d,%d) "
+           "%s=%08x %s=%08x | a_nonzero_1of64=%llu | copy: samples=%u bad=%u "
+           "reader: samples=%u bad=%u %s\n",
+           s_g2c.pending, k == 1 ? "copy" : "reader", (unsigned long long) bad,
+           (unsigned long long) W * H, up[0], up[1], up[2], down[0], down[1], down[2],
+           maxd[0], maxd[1], maxd[2], fx, fy, k == 1 ? "linear" : "orig", fa,
+           k == 1 ? "nearest" : "fused", fb, (unsigned long long) nonzero,
+           s_g2c.samples[1], s_g2c.bad[1], s_g2c.samples[2], s_g2c.bad[2],
+           bad ? "MISMATCH" : "EXACT");
+   s_g2c.pending = 0;
+}
+
+template <chip CHIP>
+static void
+pons_c4_g2_after_rp_impl(struct tu_cmd_buffer *cmd)
+{
+   struct tu_cmd_buffer *sec = cmd->pons_c4.g2_sec;
+   const uint32_t sample = cmd->pons_c4.g2_sample;
+   const unsigned kind = cmd->pons_c4.g2_kind;
+   const uint32_t W = cmd->pons_c4.W, H = cmd->pons_c4.H;
+   cmd->pons_c4.g2_sec = NULL;
+   cmd->pons_c4.g2_kind = 0;
+   VkImageView views[2];
+   uint64_t done_iova;
+   {
+      std::lock_guard<std::mutex> g(s_g2c.mtx);
+      if (s_g2c.pending != sample)
+         return;
+      if (!pons_c4_g2_init_locked(cmd->device, W, H)) {
+         fprintf(stderr, "[TU_FUSE_COPY G2] scratch image setup failed, G2 disabled\n");
+         s_g2c.init_failed = true;
+         s_g2c.pending = 0;
+         return;
+      }
+      views[0] = s_g2c.view[0];
+      views[1] = s_g2c.view[1];
+      done_iova = s_g2c.done_bo->iova;
+   }
+   VkCommandBuffer h = tu_cmd_buffer_to_handle(cmd);
+   VkCommandBuffer sh = tu_cmd_buffer_to_handle(sec);
+   for (unsigned k = 0; k < 2; k++) {
+      VkRenderingAttachmentInfo att = {};
+      att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+      att.imageView = views[k];
+      att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      att.resolveMode = VK_RESOLVE_MODE_NONE;
+      att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+      VkRenderingInfo ri = {};
+      ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+      ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      ri.renderArea = { { 0, 0 }, { W, H } };
+      ri.layerCount = 1;
+      ri.colorAttachmentCount = 1;
+      ri.pColorAttachments = &att;
+      /* copy: 1 = as recorded, 3 = nearest probe; reader: 1 = orig, 2 = fused */
+      cmd->pons_c4.force = (uint8_t) (k == 0 ? 1 : (kind == 1 ? 3 : 2));
+      tu_CmdBeginRendering<CHIP>(h, &ri);
+      tu_CmdExecuteCommands(h, 1, &sh);
+      tu_CmdEndRendering2EXT(h, NULL);
+   }
+   cmd->pons_c4.force = 0;
+
+   VkMemoryBarrier2 mb = {};
+   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+   mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+   mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   VkDependencyInfo di = {};
+   di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+   di.memoryBarrierCount = 1;
+   di.pMemoryBarriers = &mb;
+   tu_CmdPipelineBarrier2(h, &di);
+   tu_emit_cache_flush<CHIP>(cmd);
+   struct tu_cs *cs = &cmd->cs;
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+   tu_cs_emit_qw(cs, done_iova);
+   tu_cs_emit(cs, sample);
+}
+
+void
+pons_c4_g2_after_rp(struct tu_cmd_buffer *cmd)
+{
+   TU_CALLX(cmd->device, pons_c4_g2_after_rp_impl)(cmd);
+}
+/* ==== end PONS v128 C4 (G2) =============================================== */

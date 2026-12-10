@@ -223,8 +223,14 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
       apply_sy(state, compiler->mergedregs);
 
    if (is_barrier(n)) {
+      static int s_bar_no_sy = -1;
+      if (s_bar_no_sy < 0) {
+         const char *bv = getenv("TU_BAR_NO_POST_SY");
+         s_bar_no_sy = (bv && bv[0] == '1') ? 1 : 0;
+      }
       state->force_ss = true;
-      state->force_sy = true;
+      if (!(s_bar_no_sy && n->opc == OPC_BAR))
+         state->force_sy = true;
    } else {
       state->force_ss = false;
       state->force_sy = false;
@@ -688,6 +694,126 @@ insert_nop_flags(struct ir3_legalize_ctx *ctx,
  * yet fully legalized.
  */
 
+static unsigned
+pons_v123_legalize_bits(void)
+{
+   static int s = -1;
+   if (s < 0) {
+      const char *v = getenv("TU_V123_CLOTH");
+      s = (v && v[0]) ? atoi(v) : 0;
+   }
+   return (unsigned)s;
+}
+
+/* PONS v123 (TU_V123_CLOTH & 2): the phi-copy movs that RA leaves at the very
+ * end of a loop preheader force (nopN)/(rptN)nop at the top of the loop
+ * header, and those nops then run on EVERY iteration although only the entry
+ * edge needs them.  When legalizing a block whose single successor is a loop
+ * header reached through a forward edge, compute the delay the header's
+ * leading instructions need because of this block's pending writes alone and
+ * emit it here (once per loop entry).  The header is still legalized against
+ * all of its predecessors, so this only moves nops; it never removes a
+ * required one.  Bit-exact.
+ */
+static void
+pons_v123_pad_preheader(struct ir3_legalize_ctx *ctx, struct ir3_block *block,
+                        struct ir3_legalize_state *state)
+{
+   struct ir3_block *h = block->successors[0];
+   if (!h || block->successors[1] || h->index <= block->index)
+      return;
+   if (state->force_ss || state->force_sy)
+      return;
+   bool backedge = false;
+   for (unsigned i = 0; i < h->predecessors_count; i++) {
+      if (h->predecessors[i]->index >= h->index)
+         backedge = true;
+   }
+   if (!backedge)
+      return;
+
+   struct ir3_legalize_state *tmp = malloc(sizeof(*tmp));
+   if (!tmp)
+      return;
+   memcpy(tmp, state, sizeof(*tmp));
+   const unsigned c = state->cycle;
+   for (unsigned i = 0; i < ARRAY_SIZE(tmp->pred_ready); i++)
+      tmp->pred_ready[i] = MAX2(tmp->pred_ready[i], c) - c;
+   for (unsigned i = 0; i < ARRAY_SIZE(tmp->alu_nop.full_ready); i++) {
+      tmp->alu_nop.full_ready[i] = MAX2(tmp->alu_nop.full_ready[i], c) - c;
+      tmp->alu_nop.half_ready[i] = MAX2(tmp->alu_nop.half_ready[i], c) - c;
+      tmp->non_alu_nop.full_ready[i] = MAX2(tmp->non_alu_nop.full_ready[i], c) - c;
+      tmp->non_alu_nop.half_ready[i] = MAX2(tmp->non_alu_nop.half_ready[i], c) - c;
+   }
+   /* a0/a1 readiness is not propagated across blocks by the merge either. */
+   tmp->addr_ready[0] = tmp->addr_ready[1] = 0;
+   tmp->cycle = 0;
+
+   unsigned need = 0;
+   foreach_instr (n, &h->instr_list) {
+      if (is_meta(n))
+         continue;
+      need = MAX2(need, ir3_required_delay(tmp, ctx->compiler, n));
+      /* A write inside the header supersedes our pending write for later
+       * readers; the header handles its own latencies.
+       */
+      foreach_dst (dst, n) {
+         if (dst->flags & (IR3_REG_RT | IR3_REG_DUMMY | IR3_REG_SHARED |
+                           IR3_REG_UNIFORM | IR3_REG_RELATIV))
+            continue;
+         unsigned num = post_ra_reg_num(dst);
+         for (unsigned e = 0; e < post_ra_reg_elems(dst); e++, num++) {
+            for (unsigned ca = 0; ca < 2; ca++) {
+               for (unsigned ms = 0; ms < 2; ms++) {
+                  if (!ms && !ctx->compiler->mergedregs)
+                     continue;
+                  if ((dst->flags & IR3_REG_PREDICATE) && !ms)
+                     continue;
+                  unsigned *slot = get_ready_slot(tmp, dst, num, ca, ms);
+                  if (!slot)
+                     continue;
+                  if (!ms && !(dst->flags & IR3_REG_PREDICATE)) {
+                     for (unsigned k = 0; k < reg_elem_size(dst); k++)
+                        slot[k] = 0;
+                  } else {
+                     *slot = 0;
+                  }
+               }
+            }
+         }
+      }
+      if (count_instruction(n, ctx->compiler))
+         tmp->cycle += 1 + n->repeat + n->nop;
+      if (tmp->cycle > 8)
+         break;
+   }
+   free(tmp);
+
+   if (!need)
+      return;
+   need = MIN2(need, 6);
+
+   struct ir3_instruction *term = ir3_block_get_terminator(block);
+   struct ir3_instruction *last = NULL;
+   foreach_instr_rev (n, &block->instr_list) {
+      if (n == term || is_meta(n))
+         continue;
+      last = n;
+      break;
+   }
+   if (last && last->opc == OPC_NOP && !(last->flags & (IR3_INSTR_SS | IR3_INSTR_SY)) &&
+       last->repeat + need <= 5) {
+      last->repeat += need;
+      state->cycle += need;
+      return;
+   }
+   struct ir3_builder build =
+      ir3_builder_at(term ? ir3_before_instr(term) : ir3_after_block(block));
+   struct ir3_instruction *nop = ir3_NOP(&build);
+   nop->repeat = need - 1;
+   ir3_update_legalize_state(state, ctx->compiler, nop);
+}
+
 static bool
 legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
 {
@@ -919,6 +1045,9 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
       list_delinit(&baryf->node);
       list_add(&baryf->node, &block->instr_list);
    }
+
+   if (pons_v123_legalize_bits() & 2)
+      pons_v123_pad_preheader(ctx, block, state);
 
    bd->valid = true;
 
@@ -2490,6 +2619,206 @@ align_aliases(struct ir3 *ir)
    ralloc_free(ctx);
 }
 
+
+/* PONS v78: Global CFG constant propagation for a1.x to delete redundant `mova1 a1.x, <imm>`
+ * and their 6-cycle `(rpt5)nop` latency stalls before legalize_block().
+ * Controlled by TU_A1_CSE=1 (100% mathematically bit-exact). */
+enum pons_a1_kind {
+   PONS_A1_UNDEF = 0,
+   PONS_A1_CONST = 1,
+   PONS_A1_VARYING = 2,
+};
+
+struct pons_a1_state {
+   enum pons_a1_kind kind;
+   uint32_t val;
+};
+
+static struct pons_a1_state
+pons_a1_meet(struct pons_a1_state a, struct pons_a1_state b)
+{
+   if (a.kind == PONS_A1_UNDEF)
+      return b;
+   if (b.kind == PONS_A1_UNDEF)
+      return a;
+   if (a.kind == PONS_A1_CONST && b.kind == PONS_A1_CONST && a.val == b.val)
+      return a;
+   return (struct pons_a1_state){ .kind = PONS_A1_VARYING, .val = 0 };
+}
+
+static bool
+pons_is_imm_mova1(struct ir3_instruction *instr, uint32_t *out_val)
+{
+   if (instr->opc != OPC_MOV || !writes_addr1(instr))
+      return false;
+   if (instr->srcs_count < 1 || !(instr->srcs[0]->flags & IR3_REG_IMMED))
+      return false;
+   /* Only handle plain immediate mova1 (no repeat, no modifiers, no indirect) */
+   if (instr->repeat != 0)
+      return false;
+   *out_val = instr->srcs[0]->uim_val;
+   return true;
+}
+
+static void
+pons_opt_redundant_mova1(struct ir3 *ir, struct ir3_block *start_block)
+{
+   static int s_a1_cse = -1;
+   if (s_a1_cse < 0) {
+      const char *v = getenv("TU_A1_CSE");
+      s_a1_cse = (v && v[0] >= '1' && v[0] <= '2') ? (v[0] - '0') : 0;
+   }
+   if (!s_a1_cse)
+      return;
+
+   /* Index all blocks */
+   unsigned nblocks = 0;
+   bool in_body = false;
+   foreach_block (block, &ir->block_list) {
+      block->index = nblocks++;
+   }
+   if (nblocks == 0)
+      return;
+
+   bool *is_body = calloc(nblocks, sizeof(bool));
+   struct pons_a1_state *in_st = calloc(nblocks, sizeof(*in_st));
+   struct pons_a1_state *out_st = calloc(nblocks, sizeof(*out_st));
+
+   in_body = false;
+   foreach_block (block, &ir->block_list) {
+      if (block == start_block)
+         in_body = true;
+      is_body[block->index] = in_body;
+   }
+
+   /* Mode 2: if body has >= 2 `mova1 a1.x, 0` across branches and start_block does NOT
+    * already set a1.x unconditionally before any branch/a1-read, clone one `mova1 a1.x, 0`
+    * at the start of start_block so ALL dominated branches & joins inherit a1.x == 0! */
+   if (s_a1_cse >= 2 && start_block && !start_block->in_early_preamble) {
+      unsigned cnt_zero = 0;
+      struct ir3_instruction *sample_zero = NULL;
+      bool start_has_a1 = false;
+      foreach_block (block, &ir->block_list) {
+         if (!is_body[block->index])
+            continue;
+         foreach_instr (instr, &block->instr_list) {
+            uint32_t imm = 0;
+            if (pons_is_imm_mova1(instr, &imm)) {
+               if (imm == 0) {
+                  cnt_zero++;
+                  if (!sample_zero)
+                     sample_zero = instr;
+               }
+               if (block == start_block)
+                  start_has_a1 = true;
+            }
+         }
+      }
+      if (cnt_zero >= 2 && !start_has_a1 && sample_zero) {
+         struct ir3_instruction *init = ir3_instr_clone(sample_zero);
+         init->block = start_block;
+         init->flags &= ~(IR3_INSTR_JP | IR3_INSTR_SY | IR3_INSTR_SS);
+         /* Insert right after any leading meta/input instructions at top of start_block */
+         list_delinit(&init->node);
+         struct ir3_instruction *pos = NULL;
+         foreach_instr (ins, &start_block->instr_list) {
+            if (is_meta(ins) || is_input(ins))
+               pos = ins;
+            else
+               break;
+         }
+         if (pos)
+            list_add(&init->node, &pos->node);
+         else
+            list_add(&init->node, &start_block->instr_list);
+      }
+   }
+
+   /* Fixed-point forward dataflow over body blocks */
+   bool changed = true;
+   for (unsigned iter = 0; iter < 64 && changed; iter++) {
+      changed = false;
+      foreach_block (block, &ir->block_list) {
+         unsigned bi = block->index;
+         if (!is_body[bi])
+            continue;
+
+         struct pons_a1_state cur;
+         if (block == start_block || block->predecessors_count == 0) {
+            cur = (struct pons_a1_state){ .kind = PONS_A1_VARYING, .val = 0 };
+         } else {
+            cur = (struct pons_a1_state){ .kind = PONS_A1_UNDEF, .val = 0 };
+            for (unsigned p = 0; p < block->predecessors_count; p++) {
+               struct ir3_block *pred = block->predecessors[p];
+               struct pons_a1_state pst = is_body[pred->index]
+                  ? out_st[pred->index]
+                  : (struct pons_a1_state){ .kind = PONS_A1_VARYING, .val = 0 };
+               cur = pons_a1_meet(cur, pst);
+            }
+         }
+
+         in_st[bi] = cur;
+
+         foreach_instr (instr, &block->instr_list) {
+            uint32_t imm = 0;
+            if (pons_is_imm_mova1(instr, &imm)) {
+               cur.kind = PONS_A1_CONST;
+               cur.val = imm;
+            } else if (writes_addr1(instr) || instr->opc == OPC_CALL ||
+                       instr->opc == OPC_SHPE || instr->opc == OPC_SHPS) {
+               cur.kind = PONS_A1_VARYING;
+               cur.val = 0;
+            }
+         }
+
+         if (cur.kind != out_st[bi].kind || cur.val != out_st[bi].val) {
+            out_st[bi] = cur;
+            changed = true;
+         }
+      }
+   }
+
+   /* Second pass: remove redundant immediate mova1 instructions */
+   foreach_block (block, &ir->block_list) {
+      unsigned bi = block->index;
+      if (!is_body[bi] || block->in_early_preamble)
+         continue;
+
+      struct pons_a1_state cur = in_st[bi];
+      foreach_instr_safe (instr, &block->instr_list) {
+         uint32_t imm = 0;
+         if (pons_is_imm_mova1(instr, &imm)) {
+            if (cur.kind == PONS_A1_CONST && cur.val == imm) {
+               /* Preserve any JP/SY/SS flags onto the next instruction if present;
+                * if this is the last instruction in block and has flags, keep it safe. */
+               uint32_t carry = instr->flags & (IR3_INSTR_JP | IR3_INSTR_SY | IR3_INSTR_SS);
+               if (carry) {
+                  if (instr->node.next != &block->instr_list) {
+                     struct ir3_instruction *nxt =
+                        list_entry(instr->node.next, struct ir3_instruction, node);
+                     nxt->flags |= carry;
+                     list_delinit(&instr->node);
+                  }
+               } else {
+                  list_delinit(&instr->node);
+               }
+            } else {
+               cur.kind = PONS_A1_CONST;
+               cur.val = imm;
+            }
+         } else if (writes_addr1(instr) || instr->opc == OPC_CALL ||
+                    instr->opc == OPC_SHPE || instr->opc == OPC_SHPS) {
+            cur.kind = PONS_A1_VARYING;
+            cur.val = 0;
+         }
+      }
+   }
+
+   free(is_body);
+   free(in_st);
+   free(out_st);
+}
+
 bool
 ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
              bool can_speculate_preamble)
@@ -2529,6 +2858,9 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
    bool relative_in_preamble = false;
    bool in_preamble = start_block != ir3_start_block(ir);
    bool has_preamble = start_block != ir3_start_block(ir);
+   uint32_t pre_instr_cnt = 0;
+   struct ir3_instruction *first_gpr_instr = NULL;
+   struct ir3_instruction *first_pred_instr = NULL;
 
    foreach_block (block, &ir->block_list) {
       if (block == start_block)
@@ -2544,11 +2876,15 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
 
          if (is_meta(instr))
             continue;
+         if (in_preamble)
+            pre_instr_cnt++;
 
          foreach_src (reg, instr) {
             if (in_preamble) {
-               if (!(reg->flags & IR3_REG_SHARED) && is_reg_gpr(reg))
+               if (!(reg->flags & IR3_REG_SHARED) && is_reg_gpr(reg)) {
                   gpr_in_preamble = true;
+                  if (!first_gpr_instr) first_gpr_instr = instr;
+               }
                if (reg->flags & IR3_REG_RELATIV)
                   relative_in_preamble = true;
             }
@@ -2557,8 +2893,10 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
          foreach_dst (reg, instr) {
             if (is_dest_gpr(reg)) {
                if (in_preamble) {
-                  if (!(reg->flags & IR3_REG_SHARED))
+                  if (!(reg->flags & IR3_REG_SHARED)) {
                      gpr_in_preamble = true;
+                     if (!first_gpr_instr) first_gpr_instr = instr;
+                  }
                   if (reg->flags & IR3_REG_RELATIV)
                      relative_in_preamble = true;
                }
@@ -2568,6 +2906,7 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
          if (in_preamble && writes_pred(instr) &&
              !(instr->dsts[0]->flags & IR3_REG_UNIFORM)) {
             pred_in_preamble = true;
+            if (!first_pred_instr) first_pred_instr = instr;
          }
       }
    }
@@ -2580,6 +2919,32 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
    if (relative_in_preamble && so->early_preamble &&
        IR3_QUIRK(ctx->compiler, QCTDD10789828_no_a0_ep))
       so->early_preamble = false;
+
+   {
+      static int s_epre = -1;
+      static FILE *s_ef = NULL;
+      if (s_epre < 0) {
+         const char *v = getenv("TU_EPRE_AUDIT");
+         s_epre = (v && v[0] == '1') ? 1 : 0;
+         if (s_epre) {
+            s_ef = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/epre_audit.tsv", "w");
+            if (s_ef) {
+               fprintf(s_ef, "stage\thas_pre\tpre_ins\tearly_pre\tcan_spec\tgpr\tpred\trel\tgpr_opc\tpred_opc\n");
+               fflush(s_ef);
+            }
+         }
+      }
+      if (s_epre && s_ef && has_preamble) {
+         fprintf(s_ef, "%d\t%d\t%u\t%d\t%d\t%d\t%d\t%d\t%s(%u)\t%s\n",
+                 (int)so->type, has_preamble ? 1 : 0, pre_instr_cnt,
+                 so->early_preamble ? 1 : 0, can_speculate_preamble ? 1 : 0,
+                 gpr_in_preamble ? 1 : 0, pred_in_preamble ? 1 : 0,
+                 relative_in_preamble ? 1 : 0,
+                 first_gpr_instr ? (disasm_a3xx_instr_name(first_gpr_instr->opc)[0] ? disasm_a3xx_instr_name(first_gpr_instr->opc) : "opc_noname") : "none", first_gpr_instr ? (unsigned)first_gpr_instr->opc : 0u,
+                 first_pred_instr ? disasm_a3xx_instr_name(first_pred_instr->opc) : "none");
+         fflush(s_ef);
+      }
+   }
 
    /* On a7xx, sync behavior for a1.x is different in the early preamble. RaW
     * dependencies must be synchronized with (ss) there must be an extra
@@ -2598,6 +2963,8 @@ ir3_legalize(struct ir3 *ir, struct ir3_shader_variant *so, int *max_bary,
    if (ir3_shader_debug & IR3_DBG_EXPANDRPT) {
       dbg_expand_rpt(ir);
    }
+
+   pons_opt_redundant_mova1(ir, start_block);
 
    /* process each block: */
    do {

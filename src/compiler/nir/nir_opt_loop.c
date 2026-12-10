@@ -350,7 +350,7 @@ has_phi_with_constant_src(nir_block *block, nir_block *pred)
  *       Prevent by e.g. restricting to single-exit loops.
  */
 static bool
-should_peel_initial_break(nir_loop *loop)
+should_peel_initial_break(nir_loop *loop, mesa_shader_stage stage)
 {
    nir_block *header_block = nir_loop_first_block(loop);
    nir_cf_node *if_node = nir_cf_node_next(&header_block->cf_node);
@@ -373,8 +373,37 @@ should_peel_initial_break(nir_loop *loop)
    if (has_phi_with_constant_src(header_block, nir_loop_last_block(loop)))
       return true;
 
-   return nir_block_contains_work(nir_cf_node_cf_tree_next(if_node)) &&
-          can_constant_fold(nir_get_scalar(nif->condition.ssa, 0), header_block);
+   bool has_work = nir_block_contains_work(nir_cf_node_cf_tree_next(if_node));
+   if (has_work && can_constant_fold(nir_get_scalar(nif->condition.ssa, 0), header_block))
+      return true;
+
+   /* Pons Wave 12: rotate simple dynamic top-tested while loops into bottom-tested
+    * do-while loops so Adreno ir3 eliminates the 9-cycle top-of-loop (ss)(nop3) cmps/br stall! */
+   static int s_rotate = -1;
+   if (s_rotate < 0) {
+      const char *v = getenv("TU_ROTATE_LOOPS");
+      s_rotate = (v && v[0] >= '1' && v[0] <= '2') ? (v[0] - '0') : 0;
+   }
+   if (has_work && ((s_rotate == 1 && stage == MESA_SHADER_COMPUTE) || s_rotate == 2)) {
+      unsigned non_phi = 0;
+      bool pure = true;
+      nir_foreach_instr(instr, header_block) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         if (instr->type != nir_instr_type_alu &&
+             instr->type != nir_instr_type_load_const) {
+            pure = false;
+            break;
+         }
+         if (++non_phi > 4) {
+            pure = false;
+            break;
+         }
+      }
+      if (pure)
+         return true;
+   }
+   return false;
 }
 
 /**
@@ -410,7 +439,7 @@ should_peel_initial_break(nir_loop *loop)
  *
  */
 static bool
-opt_loop_peel_initial_break(nir_loop *loop)
+opt_loop_peel_initial_break(nir_loop *loop, mesa_shader_stage stage)
 {
    nir_block *header_block = nir_loop_first_block(loop);
    nir_block *prev_block = nir_cf_node_cf_tree_prev(&loop->cf_node);
@@ -443,7 +472,7 @@ opt_loop_peel_initial_break(nir_loop *loop)
    if (nir_block_ends_in_jump(nir_loop_last_block(loop)))
       return false;
 
-   if (!should_peel_initial_break(loop))
+   if (!should_peel_initial_break(loop, stage))
       return false;
 
    /* Even though this if statement has a jump on one side, we may still have
@@ -740,7 +769,7 @@ opt_loop_cf_list(nir_builder *b, struct exec_list *cf_list,
          assert(!nir_loop_has_continue_construct(loop));
          progress |= opt_loop_cf_list(b, &loop->body, loop);
          progress |= opt_loop_last_block(nir_loop_last_block(loop), true, false);
-         progress |= opt_loop_peel_initial_break(loop);
+         progress |= opt_loop_peel_initial_break(loop, b->shader->info.stage);
          break;
       }
 

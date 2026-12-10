@@ -33,6 +33,10 @@
 #include "tu_subsampled_image.h"
 #include "tu_wsi.h"
 
+/* PONS v121 G1 (tu_cmd_buffer.cc): no-ops unless TU_RES_TRACE=1. */
+void pons_rt_img_bind(const struct tu_image *image);
+void pons_rt_img_unbind(const struct tu_image *image);
+
 uint32_t
 tu6_plane_count(VkFormat format)
 {
@@ -360,7 +364,12 @@ ubwc_possible(struct tu_device *device,
        !info->props.ubwc_unorm_snorm_int_compatible)
       return false;
 
-   if (!info->props.has_8bpp_ubwc &&
+   static int s_8bpp_ubwc = -1;
+   if (__builtin_expect(s_8bpp_ubwc < 0, 0)) {
+      const char *e = getenv("TU_8BPP_UBWC");
+      s_8bpp_ubwc = (e && e[0] == '1') ? 1 : 0;
+   }
+   if (!info->props.has_8bpp_ubwc && !s_8bpp_ubwc &&
        vk_format_get_blocksizebits(format) == 8 &&
        vk_format_get_plane_count(format) == 1)
       return false;
@@ -722,6 +731,25 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
    if (TU_DEBUG(NOUBWC)) {
       ubwc_enabled = false;
    }
+   {
+      static int s_ubwc_audit = -1;
+      if (s_ubwc_audit < 0) {
+         const char *uv = getenv("TU_UBWC_AUDIT");
+         s_ubwc_audit = (uv && uv[0] == '1') ? 1 : 0;
+      }
+      if (s_ubwc_audit && image->vk.extent.width >= 512 && image->vk.extent.height >= 512) {
+         FILE *uf = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/ubwc_audit.txt", "a");
+         if (uf) {
+            fprintf(uf, "%ux%u fmt=%s ubwc=%d lin=%d flags=0x%x usage=0x%x mips=%u\n",
+                    image->vk.extent.width, image->vk.extent.height,
+                    util_format_name(vk_format_to_pipe_format(image->vk.format)),
+                    (int)ubwc_enabled, (int)force_linear_tile,
+                    (unsigned)pCreateInfo->flags, (unsigned)pCreateInfo->usage,
+                    (unsigned)pCreateInfo->mipLevels);
+            fclose(uf);
+         }
+      }
+   }
 
    /* Layout computation begins here */
    enum a6xx_tile_mode tile_mode = TILE6_3;
@@ -966,6 +994,9 @@ tu_CreateImage(VkDevice _device,
 
    VK_FROM_HANDLE(tu_device, device, _device);
 
+   if (pCreateInfo->flags & VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)
+      p_atomic_set(&device->has_sparse_aliased_resource, true);
+
    if (wsi_common_is_swapchain_image(pCreateInfo)) {
       return wsi_common_create_swapchain_image(device->physical_device->vk.wsi_device,
                                                pCreateInfo,
@@ -1115,6 +1146,7 @@ tu_DestroyImage(VkDevice _device,
       return;
 
    TU_RMV(image_destroy, device, image);
+   pons_rt_img_unbind(image);   /* PONS v121 G1 */
 
 #ifdef HAVE_PERFETTO
    tu_perfetto_log_destroy_image(device, image);
@@ -1167,6 +1199,7 @@ tu_image_bind(struct tu_device *device,
    image->mem = mem;
    image->mem_offset = offset;
    image->iova = mem->iova + offset;
+   pons_rt_img_bind(image);   /* PONS v121 G1 */
 
    if (image->vk.usage & (VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT |
                           VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)) {

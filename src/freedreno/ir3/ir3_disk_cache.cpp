@@ -43,6 +43,105 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
       return;
    _mesa_blake3_update(&ctx, &compiler->options.uche_trap_base,
                      sizeof(compiler->options.uche_trap_base));
+   _mesa_blake3_update(&ctx, &compiler->delay_slots,
+                     sizeof(compiler->delay_slots));
+   uint32_t pons_flags = 0;
+   const char *e_mad = getenv("TU_FAST_MAD");
+   if (e_mad && e_mad[0] >= '1' && e_mad[0] <= '3') pons_flags |= (uint32_t)(e_mad[0] - '0') << 4;
+   const char *e_strip = getenv("TU_STRIP_DEPTH_ONLY_VS");
+   if (e_strip && e_strip[0] == '1') pons_flags |= 2u;
+   const char *e_ep = getenv("TU_EARLY_PREAMBLE");
+   if (e_ep && e_ep[0] >= '1' && e_ep[0] <= '5') pons_flags |= (uint32_t)(e_ep[0] - '0') << 8;
+   const char *e_fp16 = getenv("TU_FAST_FP16");
+   if (e_fp16 && e_fp16[0] >= '1' && e_fp16[0] <= '9') pons_flags |= (uint32_t)(e_fp16[0] - '0') << 12;
+   const char *e_ps = getenv("TU_POSTSCHED_OPT");
+   if (e_ps && e_ps[0] >= '1' && e_ps[0] <= '6') pons_flags |= (uint32_t)(e_ps[0] - '0') << 16;
+   uint32_t unroll_cap = compiler->nir_options.max_unroll_iterations;
+   pons_flags |= (unroll_cap & 0xffu) << 20;
+   const char *e_pow = getenv("TU_POW_MUL");
+   if (e_pow && e_pow[0] == '1') pons_flags |= (1u << 29);
+   const char *e_tcap = getenv("TU_SCHED_TEX_CAP");
+   uint32_t tcap = (e_tcap && e_tcap[0] >= '1' && e_tcap[0] <= '9') ? (uint32_t)atoi(e_tcap) : 8u;
+   const char *e_pspec = getenv("TU_PREAMBLE_SPEC");
+   uint32_t pspec = (e_pspec && e_pspec[0] == '1') ? 1u : 0u;
+   const char *e_rp = getenv("TU_SCHED_READY_PRIO");
+   uint32_t rprio = (e_rp && e_rp[0] >= '1' && e_rp[0] <= '2') ? (uint32_t)(e_rp[0] - '0') : 0u;
+   const char *e_lmkb = getenv("TU_CS_LM_KB");
+   uint32_t lmkb = (e_lmkb && e_lmkb[0] >= '1' && e_lmkb[0] <= '9') ? ((uint32_t)atoi(e_lmkb) & 0x7fu) : 0u;
+   uint32_t pons_flags2 = (51u << 24) | ((rprio & 0xfu) << 16) | ((tcap & 0xffu) << 8) | (lmkb << 1) | pspec;
+   const char *e_licm = getenv("TU_LICM");
+   const char *e_f2u = getenv("TU_FAST_F2U");
+   const char *e_nzs = getenv("TU_CS_NO_ZERO_SHARED");
+   const char *e_csf = getenv("TU_CS_SHARED_FENCE");
+   const char *e_bsy = getenv("TU_BAR_NO_POST_SY");
+   const char *e_css = getenv("TU_CS_SS_CAP");
+   const char *e_reassoc = getenv("TU_CS_REASSOC");
+   uint32_t pons_flags3 =
+      (((e_licm && e_licm[0] >= '1' && e_licm[0] <= '6') ? (uint32_t)(e_licm[0] - '0') : 0u)) |
+      (((e_f2u && e_f2u[0] >= '1' && e_f2u[0] <= '2') ? (uint32_t)(e_f2u[0] - '0') : 0u) << 4) |
+      (((e_nzs && e_nzs[0] == '1') ? 1u : 0u) << 8) |
+      (((e_csf && e_csf[0] == '0') ? 1u : 0u) << 12) |
+      (((e_bsy && e_bsy[0] == '1') ? 1u : 0u) << 16) |
+      (((e_css && e_css[0] >= '1' && e_css[0] <= '8') ? (uint32_t)(e_css[0] - '0') : 8u) << 20) |
+      (((e_reassoc && e_reassoc[0] >= '1' && e_reassoc[0] <= '2') ? (uint32_t)(e_reassoc[0] - '0') : 0u) << 24) |
+      (((getenv("TU_POSTSCHED_PRED_PRIO") && getenv("TU_POSTSCHED_PRED_PRIO")[0] == '1') ? 1u : 0u) << 26) |
+      (((getenv("TU_CS_SINGLE_WAVE_BAR") && getenv("TU_CS_SINGLE_WAVE_BAR")[0] == '1') ? 1u : 0u) << 27) |
+      (((getenv("TU_CS_RR") && getenv("TU_CS_RR")[0] == '1') ? 1u : 0u) << 28) |
+      (((getenv("TU_ROTATE_LOOPS") && getenv("TU_ROTATE_LOOPS")[0] >= '1' && getenv("TU_ROTATE_LOOPS")[0] <= '2') ? (uint32_t)(getenv("TU_ROTATE_LOOPS")[0] - '0') : 0u) << 29);
+   _mesa_blake3_update(&ctx, &pons_flags, sizeof(pons_flags));
+   _mesa_blake3_update(&ctx, &pons_flags2, sizeof(pons_flags2));
+   const char *e_ftex = getenv("TU_FAST_FP16_TEX");
+   const char *e_csdbl = getenv("TU_CS_DBL_TS");
+   const char *e_fsdbl = getenv("TU_FS_DBL_TS_MAX");
+   const char *e_pftxl = getenv("TU_PREFETCH_TXL0");
+   uint32_t fsdbl_v = (e_fsdbl && e_fsdbl[0]) ? ((uint32_t)(atoi(e_fsdbl) & 0x7fu) | 0x80u) : 0u;
+   uint32_t pons_flags4 = ((e_ftex && e_ftex[0] >= '1' && e_ftex[0] <= '2') ? (uint32_t)(e_ftex[0] - '0') : 0u) |
+      (((getenv("TU_PREFETCH_CHASE") && getenv("TU_PREFETCH_CHASE")[0] == '1') ? 1u : 0u) << 4) |
+      (((e_pftxl && e_pftxl[0] == '1') ? 1u : 0u) << 5) |
+      (((e_csdbl && e_csdbl[0] >= '1' && e_csdbl[0] <= '2') ? (uint32_t)(e_csdbl[0] - '0') : 0u) << 8) |
+      (fsdbl_v << 12) |
+      (((getenv("TU_SFU_FOLD") && getenv("TU_SFU_FOLD")[0] >= '1' && getenv("TU_SFU_FOLD")[0] <= '3') ? (uint32_t)(getenv("TU_SFU_FOLD")[0] - '0') : 0u) << 20) |
+      (((getenv("TU_PREAMBLE_OPT") && getenv("TU_PREAMBLE_OPT")[0] == '1') ? 1u : 0u) << 22) |
+      (((getenv("TU_BLEND_MAT") && getenv("TU_BLEND_MAT")[0] >= '1' && getenv("TU_BLEND_MAT")[0] <= '3') ? (uint32_t)(getenv("TU_BLEND_MAT")[0] - '0') : 0u) << 24) |
+      (((getenv("TU_TIGHT_CS_SCHED") && getenv("TU_TIGHT_CS_SCHED")[0] >= '1' && getenv("TU_TIGHT_CS_SCHED")[0] <= '3') ? (uint32_t)(getenv("TU_TIGHT_CS_SCHED")[0] - '0') : 0u) << 26) |
+      (((getenv("TU_FP16_PHI") && getenv("TU_FP16_PHI")[0] >= '1' && getenv("TU_FP16_PHI")[0] <= '3') ? (uint32_t)(getenv("TU_FP16_PHI")[0] - '0') : 0u) << 28) |
+      (((getenv("TU_VEC_SCALAR_MUL") && getenv("TU_VEC_SCALAR_MUL")[0] >= '1' && getenv("TU_VEC_SCALAR_MUL")[0] <= '2') ? 1u : 0u) << 30) |
+      (((getenv("TU_UNIFORM_LDS") && getenv("TU_UNIFORM_LDS")[0] >= '1' && getenv("TU_UNIFORM_LDS")[0] <= '2') ? 1u : 0u) << 31);
+   _mesa_blake3_update(&ctx, &pons_flags3, sizeof(pons_flags3));
+   _mesa_blake3_update(&ctx, &pons_flags4, sizeof(pons_flags4));
+   uint32_t pons_flags5 =
+      ((getenv("TU_FS_RR") && getenv("TU_FS_RR")[0] >= '1' && getenv("TU_FS_RR")[0] <= '2') ? (uint32_t)(getenv("TU_FS_RR")[0] - '0') : 0u) |
+      (((getenv("TU_SAM_CLUSTER") && getenv("TU_SAM_CLUSTER")[0] >= '1' && getenv("TU_SAM_CLUSTER")[0] <= '4') ? (uint32_t)(getenv("TU_SAM_CLUSTER")[0] - '0') : 0u) << 4) |
+      (((getenv("TU_CLIFF_SCHED") && getenv("TU_CLIFF_SCHED")[0] >= '1' && getenv("TU_CLIFF_SCHED")[0] <= '3') ? (uint32_t)(getenv("TU_CLIFF_SCHED")[0] - '0') : 0u) << 8) |
+      (((getenv("TU_TREE_BALANCE") && getenv("TU_TREE_BALANCE")[0] >= '1' && getenv("TU_TREE_BALANCE")[0] <= '3') ? (uint32_t)(getenv("TU_TREE_BALANCE")[0] - '0') : 0u) << 10) |
+      (((getenv("TU_NIR_SINK") && getenv("TU_NIR_SINK")[0] >= '1' && getenv("TU_NIR_SINK")[0] <= '4') ? (uint32_t)(getenv("TU_NIR_SINK")[0] - '0') : 0u) << 12) |
+      (((getenv("TU_UNIFORM_LDS") && getenv("TU_UNIFORM_LDS")[0] >= '3' && getenv("TU_UNIFORM_LDS")[0] <= '4') ? (uint32_t)(getenv("TU_UNIFORM_LDS")[0] - '0') : 0u) << 16) |
+      (((getenv("TU_ONEHOT_SEL") && getenv("TU_ONEHOT_SEL")[0] >= '1' && getenv("TU_ONEHOT_SEL")[0] <= '2') ? (uint32_t)(getenv("TU_ONEHOT_SEL")[0] - '0') : 0u) << 20) |
+      (((getenv("TU_FP16_TXL") && getenv("TU_FP16_TXL")[0] == '1') ? 1u : 0u) << 22) |
+      (((getenv("TU_FP16_SFU_SAFE") && getenv("TU_FP16_SFU_SAFE")[0] >= '1' && getenv("TU_FP16_SFU_SAFE")[0] <= '3') ? (uint32_t)(getenv("TU_FP16_SFU_SAFE")[0] - '0') : 0u) << 24) |
+      (((getenv("TU_SSBO_ONEHOT") && getenv("TU_SSBO_ONEHOT")[0] == '1') ? 1u : 0u) << 26) |
+      (((getenv("TU_REMAT_SSBO") && getenv("TU_REMAT_SSBO")[0] >= '1' && getenv("TU_REMAT_SSBO")[0] <= '3') ? (uint32_t)(getenv("TU_REMAT_SSBO")[0] - '0') : 0u) << 28);
+   if (pons_flags5)
+      _mesa_blake3_update(&ctx, &pons_flags5, sizeof(pons_flags5));
+   {
+      static const char *const extra_envs[] = {
+         "TU_CLIFF_SCHED", "TU_REMAT_SSBO", "TU_FP16_UNIT_PACK",
+         "TU_EXP2_INT", "TU_EARLY_PRE_SAFE", "TU_FP16_NORM",
+         "TU_REMAT_ALU", "TU_FS_WAVE_TARGET", "TU_SAM_FP16", "TU_FS_SAM_HOIST",
+         "TU_POSTSCHED_OPT", "TU_PREAMBLE_REASSOC", "TU_VEC_HOLE4", "TU_A1_CSE", "TU_A1_DRAIN", "TU_SSBO_ONEHOT", "TU_REMAT_TXL", "TU_PRED_MODE", "TU_A1_NOSAMP", "TU_SFU_FOLD", "TU_FRAGCOORD_HOIST", "TU_CS_OPT", "TU_FS_SFU_OPT", "TU_FS_LIVEIN_OPT", "TU_POSTSCHED_XBLK", "TU_TREE_BALANCE", "TU_BARY_SCHED", "TU_NIR_SINK", "TU_FS_GVN_CAP", "TU_RPT_OPT", "TU_POSTVEC_SINK", "TU_OCC_RESCUE", "TU_TERRAIN_OPT", "TU_UI_ALPHA_DISCARD", "TU_CLOTH_LDS10K", "TU_V116_OPT",
+      };
+      uint64_t pons_flags6 = 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(extra_envs); i++) {
+         const char *ev = getenv(extra_envs[i]);
+         if (ev && ev[0]) {
+            _mesa_blake3_update(&ctx, extra_envs[i], strlen(extra_envs[i]));
+            _mesa_blake3_update(&ctx, ev, strlen(ev));
+            pons_flags6 |= (1ull << i);
+         }
+      }
+      if (pons_flags6)
+         _mesa_blake3_update(&ctx, &pons_flags6, sizeof(pons_flags6));
+   }
    _mesa_blake3_final(&ctx, blake3);
 
    char timestamp[BLAKE3_HEX_LEN];
@@ -207,6 +306,8 @@ bool
 ir3_disk_cache_retrieve(struct ir3_shader *shader,
                         struct ir3_shader_variant *v)
 {
+   if ((v->type == MESA_SHADER_COMPUTE && getenv("TU_DUMP_CS_SHA1")) || getenv("TU_DUMP_ANY_SHA1"))
+      return false;
    if (!shader->compiler->disk_cache)
       return false;
 

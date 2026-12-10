@@ -100,6 +100,10 @@ struct ra_spill_ctx {
    struct rb_tree half_live_intervals;
 
    struct ir3_pressure cur_pressure, max_pressure;
+   unsigned dump_peak_target;
+   unsigned cur_block_max_full;
+   bool dump_peak_done;
+   const char *dump_shader_name;
 
    struct ir3_pressure limit_pressure;
 
@@ -1024,6 +1028,34 @@ update_max_pressure(struct ra_spill_ctx *ctx)
 
    ctx->max_pressure.full =
       MAX2(ctx->max_pressure.full, ctx->cur_pressure.full);
+   if (ctx->cur_pressure.full > ctx->cur_block_max_full)
+      ctx->cur_block_max_full = ctx->cur_pressure.full;
+   if (ctx->dump_peak_target && !ctx->dump_peak_done &&
+       ctx->cur_pressure.full >= ctx->dump_peak_target) {
+      ctx->dump_peak_done = true;
+      FILE *pf = (getenv("TU_PEAK_DUMP") && getenv("TU_PEAK_DUMP")[0] == '2' ? stderr : fopen("/data/user/0/io.github.pons/cache/amphora-tmp/peak_ir3_e7.txt", "a"));
+      if (pf) {
+         fprintf(pf, "=== PEAK %s cur_full=%u cur_half=%u cur_shared=%u ===\n",
+                 ctx->dump_shader_name ? ctx->dump_shader_name : "?",
+                 ctx->cur_pressure.full, ctx->cur_pressure.half, ctx->cur_pressure.shared);
+         rb_tree_foreach (struct ir3_reg_interval, iv, &ctx->reg_ctx.intervals, node) {
+            struct ir3_register *r = iv->reg;
+            unsigned sz = reg_size(r);
+            int is_h = (r->flags & IR3_REG_HALF) ? 1 : 0;
+            int is_sh = (r->flags & IR3_REG_SHARED) ? 1 : 0;
+            struct ir3_instruction *di = r->instr;
+            fprintf(pf, "  ssa_%u:%u sz=%u %s%s opc=%u(%s) cat=%d blk=%u wrm=0x%x\n",
+                    di ? di->serialno : 0, r->name, sz,
+                    is_sh ? "SH_" : "", is_h ? "HALF" : "FULL",
+                    di ? (unsigned)di->opc : 0,
+                    (di && di->opc < 512) ? (disasm_a3xx_instr_name(di->opc) ? disasm_a3xx_instr_name(di->opc) : "?") : "?",
+                    di ? (int)opc_cat(di->opc) : -1,
+                    (di && di->block) ? di->block->index : 9999,
+                    r->wrmask);
+         }
+         if (pf != stderr) fclose(pf);
+      }
+   }
    ctx->max_pressure.half =
       MAX2(ctx->max_pressure.half, ctx->cur_pressure.half);
    ctx->max_pressure.shared =
@@ -1865,6 +1897,7 @@ static void
 handle_block(struct ra_spill_ctx *ctx, struct ir3_block *block)
 {
    memset(&ctx->cur_pressure, 0, sizeof(ctx->cur_pressure));
+   ctx->cur_block_max_full = 0;
    rb_tree_init(&ctx->reg_ctx.intervals);
    rb_tree_init(&ctx->full_live_intervals);
    rb_tree_init(&ctx->half_live_intervals);
@@ -1933,6 +1966,8 @@ handle_block(struct ra_spill_ctx *ctx, struct ir3_block *block)
       record_live_outs(ctx, block);
       ctx->blocks[block->index].visited = true;
    }
+   if (!ctx->limit_pressure.full)
+      block->peak_full_pressure = (uint16_t)ctx->cur_block_max_full;
 }
 
 static bool
@@ -2167,6 +2202,25 @@ ir3_calc_pressure(struct ir3_shader_variant *v, struct ir3_liveness *live,
    assert(ctx->cur_pressure.shared_half == 0);
 
    *max_pressure = ctx->max_pressure;
+   {
+      static int s_pk = -1;
+      if (s_pk < 0) {
+         const char *pv = getenv("TU_PEAK_DUMP");
+         s_pk = (pv && pv[0] >= '1' && pv[0] <= '2') ? (pv[0] - '0') : 0;
+      }
+      const char *pfilt = getenv("TU_PEAK_FILTER");
+      const char *pnm = v->name ? v->name : (v->shader && v->shader->nir && v->shader->nir->info.name ? v->shader->nir->info.name : "");
+      if (s_pk && strstr(pnm, pfilt ? pfilt : "e7eda1b0") && max_pressure->full >= 80) {
+         struct ra_spill_ctx *dctx = rzalloc(NULL, struct ra_spill_ctx);
+         spill_ctx_init(dctx, v, live);
+         dctx->dump_peak_target = max_pressure->full;
+         dctx->dump_shader_name = pnm;
+         foreach_block (block, &v->ir->block_list) {
+            handle_block(dctx, block);
+         }
+         ralloc_free(dctx);
+      }
+   }
    ralloc_free(ctx);
 }
 

@@ -83,12 +83,32 @@
  * before using LRZ.
  */
 
+static bool
+pons_lrz_stats_enabled(void)
+{
+   static int en = -1;
+   if (en < 0) {
+      const char *v = getenv("TU_LRZ_STATS");
+      en = (v && v[0] == '1') ? 1 : 0;
+   }
+   return en == 1;
+}
+
+static uint64_t g_lrz_draws = 0;
+static uint64_t g_lrz_en = 0;
+static uint64_t g_lrz_wr = 0;
+static uint64_t g_lrz_dis_wr = 0;
+static uint64_t g_lrz_inval = 0;
+static const char *g_lrz_last_dis = "(none)";
+static const char *g_lrz_last_inval = "(none)";
+
 static inline void
 tu_lrz_invalidate(struct tu_cmd_buffer *cmd, const char *reason)
 {
    cmd->state.lrz.valid = false;
    cmd->state.rp.lrz_disable_for_next_rp = true;
    cmd->state.rp.lrz_disable_reason = reason;
+   if (pons_lrz_stats_enabled()) { __sync_fetch_and_add(&g_lrz_inval, 1); g_lrz_last_inval = reason; }
    cmd->state.rp.lrz_disabled_at_draw = cmd->state.rp.drawcall_count;
    perf_debug(cmd->device, "Disabling LRZ because '%s' at draw %u", reason,
               cmd->state.rp.lrz_disabled_at_draw);
@@ -103,6 +123,7 @@ tu_lrz_disable_write_for_rp(struct tu_cmd_buffer *cmd, const char *reason)
       return;
 
    cmd->state.rp.lrz_write_disabled = true;
+   if (pons_lrz_stats_enabled()) { __sync_fetch_and_add(&g_lrz_dis_wr, 1); g_lrz_last_dis = reason; }
    cmd->state.rp.lrz_write_disabled_at_draw = cmd->state.rp.drawcall_count;
    cmd->state.rp.lrz_write_disable_reason = reason;
    perf_debug(
@@ -840,7 +861,7 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
           */
          if (lrz->fast_clear)
             tu_cs_emit_regs(cs, GRAS_LRZ_DEPTH_CLEAR(CHIP, lrz->depth_clear_value.depthStencil.depth));
-      } else {
+      } else if constexpr (CHIP >= A7XX) {
          /* To workaround the same HW errata as above, but where we don't know
           * the clear value, copy the clear value from memory to the register.
           * This is tricky because there are two and we have to select the
@@ -849,9 +870,8 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
          const unsigned if_dwords = 4, else_dwords = if_dwords;
          uint64_t lrz_fc_iova =
             lrz->image_view->image->iova + lrz->image_view->image->lrz_layout.lrz_fc_offset;
-         // FIXME hard-coding A7XX here and below is wrong!
          uint64_t br_cur_buffer_iova =
-            lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, br_cur_buffer);
+            lrz_fc_iova + offsetof(fd_lrzfc_layout<CHIP>, br_cur_buffer);
 
          /* Make sure the value is written to memory. */
          tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
@@ -867,13 +887,13 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
          tu_cs_emit(cs, if_dwords + 1);
          /*    GRAS_LRZ_DEPTH_CLEAR = lrz_fc->buffer[1].depth_clear_val */
          cs->mem_to_reg(GRAS_LRZ_DEPTH_CLEAR(CHIP),
-                        lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, buffer[1].depth_clear_val));
+                        lrz_fc_iova + offsetof(fd_lrzfc_layout<CHIP>, buffer[1].depth_clear_val));
 
          /* } else { */
          tu_cs_emit_pkt7(cs, CP_NOP, else_dwords);
          /*    GRAS_LRZ_DEPTH_CLEAR = lrz_fc->buffer[0].depth_clear_val */
          cs->mem_to_reg(GRAS_LRZ_DEPTH_CLEAR(CHIP),
-                        lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, buffer[0].depth_clear_val));
+                        lrz_fc_iova + offsetof(fd_lrzfc_layout<CHIP>, buffer[0].depth_clear_val));
          /* } */
       }
    }
@@ -1282,8 +1302,15 @@ tu_lrz_track_stencil_tag_state(struct tu_cmd_buffer *cmd, uint32_t a)
       state.incompatible = true;
    }
 
-   if (state.incompatible)
-      tu_lrz_disable_write_for_rp(cmd, "stencil write based on depth test");
+   if (state.incompatible) {
+      static int s_sysmem_stencil = -1;
+      if (s_sysmem_stencil < 0) {
+         const char *v = getenv("TU_LRZ_SYSMEM_STENCIL");
+         s_sysmem_stencil = (v && v[0] == '1') ? 1 : 0;
+      }
+      if (!s_sysmem_stencil)
+         tu_lrz_disable_write_for_rp(cmd, "stencil write based on depth test");
+   }
 }
 
 template <chip CHIP>
@@ -1520,9 +1547,21 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
     * enable LRZ write.  But this would cause early-z/lrz to discard
     * fragments from draw A which should be visible due to draw B.
     */
-   if (blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE &&
-       z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
-      tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
+   if (blend_status == TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE && z_write_enable) {
+      static int s_lrz_sysmem = -1;
+      if (s_lrz_sysmem < 0) {
+         const char *lv = getenv("TU_LRZ_SYSMEM");
+         s_lrz_sysmem = (lv && lv[0] == '1') ? 1 : 0;
+      }
+      bool guaranteed_sysmem =
+         TU_DEBUG(SYSMEM) || s_lrz_sysmem || cmd->state.rp.has_tess || cmd->state.rp.disable_gmem;
+      if (guaranteed_sysmem || cmd->device->instance->drirc.misc.disable_conservative_lrz) {
+         /* Strict in-order execution (SYSMEM) cannot retroactively cull earlier draws:
+          * skip LRZ write ONLY for this blended draw while keeping LRZ active for later draws. */
+         gras_lrz_cntl.lrz_write = false;
+      } else {
+         tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
+      }
    }
 
    /* This is a special case because we want to avoid disabling LRZ when a
@@ -1559,6 +1598,23 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
       cmd->state.lrz.gpu_dir_set = true;
    }
 
+   if (pons_lrz_stats_enabled()) {
+      uint64_t d = __sync_add_and_fetch(&g_lrz_draws, 1);
+      if (cmd->state.lrz.enabled) __sync_fetch_and_add(&g_lrz_en, 1);
+      if (cmd->state.lrz.enabled && gras_lrz_cntl.lrz_write) __sync_fetch_and_add(&g_lrz_wr, 1);
+      if ((d & 2047u) == 0u) {
+         FILE *lf = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/lrz_stats.log", "w");
+         if (lf) {
+            fprintf(lf, "draws=%llu lrz_en=%llu (%.1f%%) lrz_wr=%llu (%.1f%%) dis_wr=%llu last_dis='%s' inval=%llu last_inval='%s'\n",
+                    (unsigned long long)d,
+                    (unsigned long long)g_lrz_en, 100.0 * (double)g_lrz_en / (double)d,
+                    (unsigned long long)g_lrz_wr, 100.0 * (double)g_lrz_wr / (double)d,
+                    (unsigned long long)g_lrz_dis_wr, g_lrz_last_dis,
+                    (unsigned long long)g_lrz_inval, g_lrz_last_inval);
+            fclose(lf);
+         }
+      }
+   }
    return gras_lrz_cntl;
 }
 

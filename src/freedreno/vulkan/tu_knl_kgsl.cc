@@ -28,6 +28,269 @@
 #include "tu_device.h"
 #include "tu_dynamic_rendering.h"
 #include "tu_knl.h"
+#include <dlfcn.h>
+#include <dirent.h>
+#include <time.h>
+#include <sys/syscall.h>
+#include <pthread.h>
+
+namespace {
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+struct ASessionCreationConfig;
+struct AWorkDuration;
+typedef struct APerformanceHintManager *(*pfn_adpf_get_mgr)(void);
+typedef struct APerformanceHintSession *(*pfn_adpf_create)(
+   struct APerformanceHintManager *, const int32_t *, size_t, int64_t);
+typedef int (*pfn_adpf_create_cfg)(
+   struct APerformanceHintManager *, struct ASessionCreationConfig *,
+   struct APerformanceHintSession **);
+typedef struct ASessionCreationConfig *(*pfn_cfg_create)(void);
+typedef void (*pfn_cfg_release)(struct ASessionCreationConfig *);
+typedef int (*pfn_cfg_set_tids)(struct ASessionCreationConfig *, const pid_t *, size_t);
+typedef int (*pfn_cfg_set_target)(struct ASessionCreationConfig *, int64_t);
+typedef int (*pfn_cfg_set_bool)(struct ASessionCreationConfig *, bool);
+typedef int (*pfn_adpf_set_threads)(struct APerformanceHintSession *, const pid_t *, size_t);
+typedef int (*pfn_adpf_set_eff)(struct APerformanceHintSession *, bool);
+typedef int (*pfn_adpf_report)(struct APerformanceHintSession *, int64_t);
+typedef int (*pfn_adpf_report2)(struct APerformanceHintSession *, struct AWorkDuration *);
+typedef int (*pfn_adpf_notify_wl)(struct APerformanceHintSession *, bool, bool, const char *);
+typedef int (*pfn_adpf_max_gfx)(struct APerformanceHintManager *);
+typedef struct AWorkDuration *(*pfn_wd_create)(void);
+typedef void (*pfn_wd_set_i64)(struct AWorkDuration *, int64_t);
+
+struct PonsInprocAdpf {
+   int mode;
+   bool inited;
+   struct APerformanceHintManager *mgr;
+   struct APerformanceHintSession *sess;
+   struct AWorkDuration *wd;
+   pfn_adpf_create create;
+   pfn_adpf_create_cfg create_cfg;
+   pfn_cfg_create cfg_create;
+   pfn_cfg_release cfg_release;
+   pfn_cfg_set_tids cfg_set_tids;
+   pfn_cfg_set_target cfg_set_target;
+   pfn_cfg_set_bool cfg_set_gfx;
+   pfn_cfg_set_bool cfg_set_eff;
+   pfn_adpf_set_threads set_threads;
+   pfn_adpf_set_eff set_eff;
+   pfn_adpf_report report;
+   pfn_adpf_report2 report2;
+   pfn_adpf_notify_wl notify_inc;
+   pfn_adpf_max_gfx get_max_gfx;
+   pfn_wd_create wd_create;
+   pfn_wd_set_i64 wd_set_start;
+   pfn_wd_set_i64 wd_set_total;
+   pfn_wd_set_i64 wd_set_cpu;
+   pfn_wd_set_i64 wd_set_gpu;
+   int64_t target_ns;
+   int64_t last_report_ns;
+   int64_t last_refresh_ns;
+   int64_t last_wl_ns;
+   int max_gfx_tids;
+   int32_t tids[5];
+   size_t ntids;
+   uint64_t reports;
+};
+static PonsInprocAdpf g_inproc_adpf = {};
+static pthread_mutex_t g_inproc_adpf_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t pons_mono_ns(void) {
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static size_t pons_find_game_tids(int32_t *out, size_t max_n) {
+   size_t n = 0;
+   int32_t main_t = 0, render_t = 0, cs_t = 0, sub_t = 0;
+   DIR *d = opendir("/proc/self/task");
+   if (d) {
+      struct dirent *de;
+      while ((de = readdir(d)) != NULL) {
+         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+         int tid = atoi(de->d_name);
+         char path[64], comm[64];
+         snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+         FILE *f = fopen(path, "r");
+         if (!f) continue;
+         comm[0] = 0;
+         if (fgets(comm, sizeof(comm), f)) {
+            char *nl = strchr(comm, '\n');
+            if (nl) *nl = 0;
+            if (!strcmp(comm, "Main") || strstr(comm, "Bannerlord")) { if (!main_t) main_t = tid; }
+            else if (!strcmp(comm, "Render")) { if (!render_t) render_t = tid; }
+            else if (!strcmp(comm, "dxvk-cs")) { if (!cs_t) cs_t = tid; }
+            else if (!strcmp(comm, "dxvk-submit")) { if (!sub_t) sub_t = tid; }
+         }
+         fclose(f);
+      }
+      closedir(d);
+   }
+   int32_t cur_tid = (int32_t)syscall(SYS_gettid);
+   if (!sub_t) sub_t = cur_tid;
+   int32_t cand[4] = { main_t, render_t, cs_t, sub_t };
+   for (int i = 0; i < 4 && n < max_n; i++) {
+      if (cand[i] <= 0) continue;
+      bool dup = false;
+      for (size_t j = 0; j < n; j++) if (out[j] == cand[i]) dup = true;
+      if (!dup) out[n++] = cand[i];
+   }
+   return n;
+}
+
+static void pons_inproc_adpf_log(const char *fmt, ...) {
+   FILE *f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/inproc_adpf.log", "a");
+   if (!f) return;
+   va_list ap;
+   va_start(ap, fmt);
+   vfprintf(f, fmt, ap);
+   va_end(ap);
+   fputc('\n', f);
+   fclose(f);
+}
+
+static void pons_inproc_adpf_tick(void) {
+   static int s_en = -1;
+   if (__builtin_expect(s_en < 0, 0)) {
+      const char *v = getenv("TU_INPROC_ADPF");
+      s_en = (v && v[0] >= '1' && v[0] <= '2') ? (v[0] - '0') : 0;
+   }
+   if (__builtin_expect(s_en <= 0, 1))
+      return;
+
+   int64_t now = pons_mono_ns();
+   if (__builtin_expect(g_inproc_adpf.inited && g_inproc_adpf.sess &&
+                        now - g_inproc_adpf.last_report_ns < 12000000LL, 1))
+      return;
+
+   if (pthread_mutex_trylock(&g_inproc_adpf_mtx) != 0)
+      return;
+
+   if (!g_inproc_adpf.inited) {
+      g_inproc_adpf.inited = true;
+      g_inproc_adpf.mode = s_en;
+      g_inproc_adpf.target_ns = (s_en == 2) ? 11111111LL : 8333333LL;
+      void *lib = dlopen("libandroid.so", RTLD_LAZY);
+      if (lib) {
+         auto get_mgr = (pfn_adpf_get_mgr)dlsym(lib, "APerformanceHint_getManager");
+         g_inproc_adpf.create = (pfn_adpf_create)dlsym(lib, "APerformanceHint_createSession");
+         g_inproc_adpf.create_cfg = (pfn_adpf_create_cfg)dlsym(lib, "APerformanceHint_createSessionUsingConfig");
+         g_inproc_adpf.cfg_create = (pfn_cfg_create)dlsym(lib, "ASessionCreationConfig_create");
+         g_inproc_adpf.cfg_release = (pfn_cfg_release)dlsym(lib, "ASessionCreationConfig_release");
+         g_inproc_adpf.cfg_set_tids = (pfn_cfg_set_tids)dlsym(lib, "ASessionCreationConfig_setTids");
+         g_inproc_adpf.cfg_set_target = (pfn_cfg_set_target)dlsym(lib, "ASessionCreationConfig_setTargetWorkDurationNanos");
+         g_inproc_adpf.cfg_set_gfx = (pfn_cfg_set_bool)dlsym(lib, "ASessionCreationConfig_setGraphicsPipeline");
+         g_inproc_adpf.cfg_set_eff = (pfn_cfg_set_bool)dlsym(lib, "ASessionCreationConfig_setPreferPowerEfficiency");
+         g_inproc_adpf.set_threads = (pfn_adpf_set_threads)dlsym(lib, "APerformanceHint_setThreads");
+         g_inproc_adpf.set_eff = (pfn_adpf_set_eff)dlsym(lib, "APerformanceHint_setPreferPowerEfficiency");
+         g_inproc_adpf.report = (pfn_adpf_report)dlsym(lib, "APerformanceHint_reportActualWorkDuration");
+         g_inproc_adpf.report2 = (pfn_adpf_report2)dlsym(lib, "APerformanceHint_reportActualWorkDuration2");
+         g_inproc_adpf.notify_inc = (pfn_adpf_notify_wl)dlsym(lib, "APerformanceHint_notifyWorkloadIncrease");
+         g_inproc_adpf.get_max_gfx = (pfn_adpf_max_gfx)dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount");
+         g_inproc_adpf.wd_create = (pfn_wd_create)dlsym(lib, "AWorkDuration_create");
+         g_inproc_adpf.wd_set_start = (pfn_wd_set_i64)dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos");
+         g_inproc_adpf.wd_set_total = (pfn_wd_set_i64)dlsym(lib, "AWorkDuration_setActualTotalDurationNanos");
+         g_inproc_adpf.wd_set_cpu = (pfn_wd_set_i64)dlsym(lib, "AWorkDuration_setActualCpuDurationNanos");
+         g_inproc_adpf.wd_set_gpu = (pfn_wd_set_i64)dlsym(lib, "AWorkDuration_setActualGpuDurationNanos");
+         if (get_mgr) g_inproc_adpf.mgr = get_mgr();
+         if (g_inproc_adpf.mgr && g_inproc_adpf.get_max_gfx)
+            g_inproc_adpf.max_gfx_tids = g_inproc_adpf.get_max_gfx(g_inproc_adpf.mgr);
+         if (g_inproc_adpf.wd_create) g_inproc_adpf.wd = g_inproc_adpf.wd_create();
+         pons_inproc_adpf_log("init pid=%d mgr=%p max_gfx=%d mode=%d target=%.2fms",
+                              (int)getpid(), (void*)g_inproc_adpf.mgr,
+                              g_inproc_adpf.max_gfx_tids, s_en,
+                              (double)g_inproc_adpf.target_ns / 1e6);
+      }
+   }
+
+   if (g_inproc_adpf.mgr && (!g_inproc_adpf.sess || now - g_inproc_adpf.last_refresh_ns >= 3000000000LL)) {
+      g_inproc_adpf.last_refresh_ns = now;
+      int32_t tids[5];
+      size_t n = pons_find_game_tids(tids, 4);
+      if (n > 0) {
+         if (!g_inproc_adpf.sess) {
+            int used_gfx = 0;
+            if (g_inproc_adpf.create_cfg && g_inproc_adpf.cfg_create && g_inproc_adpf.cfg_set_tids &&
+                g_inproc_adpf.cfg_set_target && g_inproc_adpf.cfg_set_gfx && g_inproc_adpf.cfg_release) {
+               size_t tries[2] = { n, 1 };
+               for (int ti = 0; ti < 2 && !g_inproc_adpf.sess; ti++) {
+                  size_t tn = tries[ti];
+                  if (ti > 0 && tn == tries[0]) continue;
+                  struct ASessionCreationConfig *cfg = g_inproc_adpf.cfg_create();
+                  if (!cfg) break;
+                  g_inproc_adpf.cfg_set_tids(cfg, tids, tn);
+                  g_inproc_adpf.cfg_set_target(cfg, g_inproc_adpf.target_ns);
+                  g_inproc_adpf.cfg_set_gfx(cfg, true);
+                  if (g_inproc_adpf.cfg_set_eff) g_inproc_adpf.cfg_set_eff(cfg, false);
+                  struct APerformanceHintSession *sout = NULL;
+                  int rc = g_inproc_adpf.create_cfg(g_inproc_adpf.mgr, cfg, &sout);
+                  g_inproc_adpf.cfg_release(cfg);
+                  pons_inproc_adpf_log("createSessionUsingConfig(gfx=1, n=%zu) rc=%d sess=%p", tn, rc, (void*)sout);
+                  if (rc == 0 && sout) {
+                     g_inproc_adpf.sess = sout;
+                     used_gfx = 1;
+                     n = tn;
+                  }
+               }
+            }
+            if (!g_inproc_adpf.sess && g_inproc_adpf.create) {
+               g_inproc_adpf.sess = g_inproc_adpf.create(g_inproc_adpf.mgr, tids, n, g_inproc_adpf.target_ns);
+               if (g_inproc_adpf.sess && g_inproc_adpf.set_eff)
+                  g_inproc_adpf.set_eff(g_inproc_adpf.sess, false);
+               pons_inproc_adpf_log("fallback createSession(n=%zu) sess=%p", n, (void*)g_inproc_adpf.sess);
+            }
+            if (g_inproc_adpf.sess) {
+               memcpy(g_inproc_adpf.tids, tids, n * sizeof(int32_t));
+               g_inproc_adpf.ntids = n;
+               pons_inproc_adpf_log("ACTIVE sess=%p gfx=%d ntids=%zu tids=[%d,%d,%d,%d]",
+                                    (void*)g_inproc_adpf.sess, used_gfx, n,
+                                    n>0?tids[0]:0, n>1?tids[1]:0, n>2?tids[2]:0, n>3?tids[3]:0);
+            }
+         } else if (g_inproc_adpf.set_threads) {
+            bool same = (n == g_inproc_adpf.ntids);
+            for (size_t i = 0; same && i < n; i++) if (tids[i] != g_inproc_adpf.tids[i]) same = false;
+            if (!same) {
+               int rc = g_inproc_adpf.set_threads(g_inproc_adpf.sess, tids, n);
+               if (rc == 0) {
+                  memcpy(g_inproc_adpf.tids, tids, n * sizeof(int32_t));
+                  g_inproc_adpf.ntids = n;
+                  pons_inproc_adpf_log("setThreads(n=%zu) OK tids=[%d,%d,%d,%d]",
+                                       n, n>0?tids[0]:0, n>1?tids[1]:0, n>2?tids[2]:0, n>3?tids[3]:0);
+               }
+            }
+         }
+      }
+   }
+
+   if (g_inproc_adpf.sess && now - g_inproc_adpf.last_report_ns >= 12000000LL) {
+      int64_t dt = (g_inproc_adpf.last_report_ns > 0) ? (now - g_inproc_adpf.last_report_ns) : 16666667LL;
+      if (dt < 8000000LL) dt = 16666667LL;
+      if (dt > 50000000LL) dt = 50000000LL;
+      g_inproc_adpf.last_report_ns = now;
+      if (g_inproc_adpf.wd && g_inproc_adpf.report2 && g_inproc_adpf.wd_set_total &&
+          g_inproc_adpf.wd_set_cpu && g_inproc_adpf.wd_set_gpu) {
+         if (g_inproc_adpf.wd_set_start) g_inproc_adpf.wd_set_start(g_inproc_adpf.wd, now - dt);
+         g_inproc_adpf.wd_set_total(g_inproc_adpf.wd, dt);
+         g_inproc_adpf.wd_set_cpu(g_inproc_adpf.wd, dt > 12000000LL ? dt - 2000000LL : dt);
+         g_inproc_adpf.wd_set_gpu(g_inproc_adpf.wd, dt);
+         g_inproc_adpf.report2(g_inproc_adpf.sess, g_inproc_adpf.wd);
+      } else if (g_inproc_adpf.report) {
+         g_inproc_adpf.report(g_inproc_adpf.sess, dt);
+      }
+      if (g_inproc_adpf.mode >= 2 && dt >= 18000000LL && g_inproc_adpf.notify_inc &&
+          now - g_inproc_adpf.last_wl_ns >= 1000000000LL) {
+         g_inproc_adpf.last_wl_ns = now;
+         g_inproc_adpf.notify_inc(g_inproc_adpf.sess, true, true, "frame_spike");
+      }
+      g_inproc_adpf.reports++;
+   }
+
+   pthread_mutex_unlock(&g_inproc_adpf_mtx);
+}
+} // anonymous namespace
+
 #include "tu_queue.h"
 #include "tu_rmv.h"
 
@@ -47,13 +310,55 @@ safe_ioctl(int fd, unsigned long request, void *arg)
    return ret;
 }
 
+static bool
+pons_kgsl_turbo_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *v = getenv("TU_KGSL_TURBO");
+      cached = (v && v[0] == '1') ? 1 : 0;
+   }
+   return cached == 1;
+}
+
+static void
+pons_kgsl_assert_pwr_max(int fd, uint32_t drawctxt_id, bool log_once)
+{
+   struct kgsl_device_constraint_pwrlevel pwr = { .level = KGSL_CONSTRAINT_PWR_MAX };
+   struct kgsl_device_constraint c = {
+      .type = KGSL_CONSTRAINT_PWRLEVEL,
+      .context_id = drawctxt_id,
+      .data = &pwr,
+      .size = sizeof(pwr),
+   };
+   struct kgsl_device_getproperty prop = {
+      .type = KGSL_PROP_PWR_CONSTRAINT,
+      .value = &c,
+      .sizebytes = sizeof(c),
+   };
+   int r_gpu = safe_ioctl(fd, IOCTL_KGSL_SETPROPERTY, &prop);
+   int e_gpu = r_gpu ? errno : 0;
+
+   if (log_once) {
+      mesa_logi("TU_KGSL_TURBO ctx=%u: PWR_CONSTRAINT(MAX) ret=%d (err=%d)",
+                drawctxt_id, r_gpu, e_gpu);
+   }
+}
+
 static int
 kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
 {
+   uint32_t flags = KGSL_CONTEXT_SAVE_GMEM |
+                    KGSL_CONTEXT_NO_GMEM_ALLOC |
+                    KGSL_CONTEXT_PREAMBLE;
+   if (pons_kgsl_turbo_enabled())
+      flags |= KGSL_CONTEXT_PWR_CONSTRAINT;
+   const char *hp = getenv("TU_KGSL_HIPRIO");
+   if (hp && hp[0] == '1')
+      flags |= (1u << KGSL_CONTEXT_PRIORITY_SHIFT);
+
    struct kgsl_drawctxt_create req = {
-      .flags = KGSL_CONTEXT_SAVE_GMEM |
-              KGSL_CONTEXT_NO_GMEM_ALLOC |
-              KGSL_CONTEXT_PREAMBLE,
+      .flags = flags,
    };
 
    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
@@ -61,6 +366,34 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
       return ret;
 
    queue->msm_queue_id = req.drawctxt_id;
+   queue->lpac_queue_id = 0;
+
+   if (pons_kgsl_turbo_enabled())
+      pons_kgsl_assert_pwr_max(dev->physical_device->local_fd, queue->msm_queue_id, true);
+
+   if (queue->type == TU_QUEUE_GFX && pons_lpac_mode() > 0) {
+      uint32_t is_lpac = 0;
+      struct kgsl_device_getproperty gp = {
+         .type = 0x2b, /* KGSL_PROP_IS_LPAC_ENABLED */
+         .value = &is_lpac,
+         .sizebytes = sizeof(is_lpac),
+      };
+      if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DEVICE_GETPROPERTY, &gp) == 0 && is_lpac) {
+         struct kgsl_drawctxt_create lreq = {
+            .flags = KGSL_CONTEXT_LPAC | KGSL_CONTEXT_NO_GMEM_ALLOC | KGSL_CONTEXT_PREAMBLE,
+         };
+         if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &lreq) == 0) {
+            queue->lpac_queue_id = lreq.drawctxt_id;
+            fprintf(stderr, "[TU_LPAC] enabled! gfx_ctx=%u lpac_ctx=%u mode=%d min_wgs=%llu route_copy=%d\n",
+                    queue->msm_queue_id, queue->lpac_queue_id, pons_lpac_mode(),
+                    (unsigned long long)pons_lpac_min_wgs(), pons_lpac_route_copy());
+         } else {
+            fprintf(stderr, "[TU_LPAC] DRAWCTXT_CREATE(LPAC) failed: %s\n", strerror(errno));
+         }
+      } else {
+         fprintf(stderr, "[TU_LPAC] KGSL_PROP_IS_LPAC_ENABLED=%u (disabled)\n", is_lpac);
+      }
+   }
 
    return 0;
 }
@@ -68,6 +401,13 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
 static void
 kgsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
 {
+   if (queue->lpac_queue_id) {
+      struct kgsl_drawctxt_destroy lreq = {
+         .drawctxt_id = queue->lpac_queue_id,
+      };
+      safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &lreq);
+      queue->lpac_queue_id = 0;
+   }
    struct kgsl_drawctxt_destroy req = {
       .drawctxt_id = queue->msm_queue_id,
    };
@@ -1548,10 +1888,79 @@ kgsl_bind_finalize(struct tu_kgsl_queue_submit *submit)
 }
 
 static VkResult
-kgsl_queue_submit(struct tu_queue *queue, void *_submit,
-                  struct vk_sync_wait *waits, uint32_t wait_count,
-                  struct vk_sync_signal *signals, uint32_t signal_count,
-                  struct tu_u_trace_submission_data *u_trace_submission_data)
+kgsl_lpac_submit(struct tu_queue *queue,
+                 const struct tu_cs_entry *entries,
+                 unsigned num_entries,
+                 bool wait_gfx, uint32_t wait_gfx_ts,
+                 uint32_t *out_lpac_ts)
+{
+   if (!queue->lpac_queue_id || num_entries == 0)
+      return VK_SUCCESS;
+
+   struct kgsl_command_object stack_cmds[64];
+   struct kgsl_command_object *cmds = stack_cmds;
+   if (num_entries > 64) {
+      cmds = static_cast<struct kgsl_command_object *>(
+         malloc(num_entries * sizeof(struct kgsl_command_object)));
+      if (!cmds)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+
+   for (unsigned i = 0; i < num_entries; i++) {
+      cmds[i] = (struct kgsl_command_object) {
+         .offset = entries[i].offset,
+         .gpuaddr = entries[i].bo->iova,
+         .size = entries[i].size,
+         .flags = KGSL_CMDLIST_IB,
+         .id = entries[i].bo->gem_handle,
+      };
+   }
+
+   struct kgsl_cmd_syncpoint_timestamp ts = {
+      .context_id = queue->msm_queue_id,
+      .timestamp = wait_gfx_ts,
+   };
+   struct kgsl_command_syncpoint sync = {
+      .type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP,
+      .priv = reinterpret_cast<uintptr_t>(&ts),
+      .size = sizeof(ts),
+   };
+
+   struct kgsl_gpu_command req = {
+      .flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,
+      .cmdlist = reinterpret_cast<uintptr_t>(cmds),
+      .cmdsize = sizeof(struct kgsl_command_object),
+      .numcmds = num_entries,
+      .synclist = wait_gfx ? reinterpret_cast<uintptr_t>(&sync) : 0,
+      .syncsize = sizeof(sync),
+      .numsyncs = wait_gfx ? 1u : 0u,
+      .context_id = queue->lpac_queue_id,
+   };
+
+   int ret = safe_ioctl(queue->device->physical_device->local_fd,
+                        IOCTL_KGSL_GPU_COMMAND, &req);
+   const int error = errno;
+   if (cmds != stack_cmds)
+      free(cmds);
+   if (ret) {
+      fprintf(stderr, "[TU_LPAC] lpac_submit failed: %s (num_entries=%u wait_gfx=%d ts=%u)\n",
+              strerror(error), num_entries, wait_gfx ? 1 : 0, wait_gfx_ts);
+      return vk_device_set_lost(&queue->device->vk, "lpac submit failed: %s\n", strerror(error));
+   }
+
+   queue->lpac_last_ts = req.timestamp;
+   queue->has_lpac_last_ts = true;
+   if (out_lpac_ts)
+      *out_lpac_ts = req.timestamp;
+   return VK_SUCCESS;
+}
+
+static VkResult
+kgsl_queue_submit_impl(struct tu_queue *queue, void *_submit,
+                       struct vk_sync_wait *waits, uint32_t wait_count,
+                       struct vk_sync_signal *signals, uint32_t signal_count,
+                       struct tu_u_trace_submission_data *u_trace_submission_data,
+                       bool wait_lpac, uint32_t wait_lpac_ts)
 {
    struct tu_kgsl_queue_submit *submit =
       static_cast<struct tu_kgsl_queue_submit *>(_submit);
@@ -1679,9 +2088,10 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
    }
 
    struct kgsl_cmd_syncpoint_timestamp ts;
+   struct kgsl_cmd_syncpoint_timestamp lpac_ts_sp;
    struct kgsl_cmd_syncpoint_fence fn;
-   struct kgsl_command_syncpoint sync = { 0 };
-   bool has_sync = false;
+   struct kgsl_command_syncpoint syncs[2] = {};
+   uint32_t num_syncs = 0;
    switch (wait_sync.state) {
    case KGSL_SYNCOBJ_STATE_SIGNALED:
       break;
@@ -1690,23 +2100,31 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
       ts.context_id = wait_sync.queue->msm_queue_id;
       ts.timestamp = wait_sync.timestamp;
 
-      has_sync = true;
-      sync.type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP;
-      sync.priv = reinterpret_cast<uintptr_t>(&ts);
-      sync.size = sizeof(ts);
+      syncs[num_syncs].type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP;
+      syncs[num_syncs].priv = reinterpret_cast<uintptr_t>(&ts);
+      syncs[num_syncs].size = sizeof(ts);
+      num_syncs++;
       break;
 
    case KGSL_SYNCOBJ_STATE_FD:
       fn.fd = wait_sync.fd;
 
-      has_sync = true;
-      sync.type = KGSL_CMD_SYNCPOINT_TYPE_FENCE;
-      sync.priv = reinterpret_cast<uintptr_t>(&fn);
-      sync.size = sizeof(fn);
+      syncs[num_syncs].type = KGSL_CMD_SYNCPOINT_TYPE_FENCE;
+      syncs[num_syncs].priv = reinterpret_cast<uintptr_t>(&fn);
+      syncs[num_syncs].size = sizeof(fn);
+      num_syncs++;
       break;
 
    default:
       UNREACHABLE("invalid syncobj state");
+   }
+   if (wait_lpac && queue->lpac_queue_id) {
+      lpac_ts_sp.context_id = queue->lpac_queue_id;
+      lpac_ts_sp.timestamp = wait_lpac_ts;
+      syncs[num_syncs].type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP;
+      syncs[num_syncs].priv = reinterpret_cast<uintptr_t>(&lpac_ts_sp);
+      syncs[num_syncs].size = sizeof(lpac_ts_sp);
+      num_syncs++;
    }
 
    int ret;
@@ -1732,9 +2150,9 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
          .cmdsize = sizeof(struct kgsl_command_object),
          .numcmds = util_dynarray_num_elements(&submit->commands,
                                                struct kgsl_command_object),
-         .synclist = reinterpret_cast<uintptr_t>(&sync),
-         .syncsize = sizeof(sync),
-         .numsyncs = has_sync != 0 ? 1 : 0,
+         .synclist = num_syncs ? reinterpret_cast<uintptr_t>(syncs) : 0,
+         .syncsize = sizeof(syncs[0]),
+         .numsyncs = num_syncs,
          .context_id = queue->msm_queue_id,
       };
 
@@ -1745,6 +2163,15 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
          req.numobjs = 1;
       }
 
+      if (pons_kgsl_turbo_enabled()) {
+         static uint32_t turbo_submits = 0;
+         req.flags |= KGSL_CMDBATCH_PWR_CONSTRAINT;
+         if ((++turbo_submits & 255u) == 0u) {
+            pons_kgsl_assert_pwr_max(queue->device->physical_device->local_fd,
+                                     queue->msm_queue_id, false);
+         }
+      }
+      pons_inproc_adpf_tick();
       ret = safe_ioctl(queue->device->physical_device->local_fd,
                        IOCTL_KGSL_GPU_COMMAND, &req);
 
@@ -1762,7 +2189,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
       uint32_t i = 0;
       util_dynarray_foreach(&submit->bind_cmds,
                             struct kgsl_gpu_aux_command_bind, bind) {
-         bool do_sync = has_sync && i == 0;
+         bool do_sync = (num_syncs > 0) && i == 0;
 
          struct kgsl_gpu_aux_command_generic aux = {
             .priv = reinterpret_cast<uintptr_t>(bind),
@@ -1779,9 +2206,9 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
             .cmdlist = reinterpret_cast<uintptr_t>(&aux),
             .cmdsize = sizeof(aux),
             .numcmds = 1,
-            .synclist = reinterpret_cast<uintptr_t>(&sync),
-            .syncsize = sizeof(sync),
-            .numsyncs = do_sync ? 1 : 0,
+            .synclist = do_sync ? reinterpret_cast<uintptr_t>(syncs) : 0,
+            .syncsize = sizeof(syncs[0]),
+            .numsyncs = do_sync ? num_syncs : 0,
             .context_id = queue->msm_queue_id,
          };
          ret = safe_ioctl(queue->device->physical_device->local_fd,
@@ -1832,6 +2259,17 @@ fail_submit:
    }
 
    return result;
+}
+
+static VkResult
+kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+                  struct vk_sync_wait *waits, uint32_t wait_count,
+                  struct vk_sync_signal *signals, uint32_t signal_count,
+                  struct tu_u_trace_submission_data *u_trace_submission_data)
+{
+   return kgsl_queue_submit_impl(queue, _submit, waits, wait_count,
+                                 signals, signal_count, u_trace_submission_data,
+                                 false, 0);
 }
 
 static int
@@ -2084,6 +2522,8 @@ static const struct tu_knl kgsl_knl_funcs = {
       .submit_add_entries = kgsl_submit_add_entries,
       .submit_add_bind = kgsl_submit_add_bind,
       .queue_submit = kgsl_queue_submit,
+      .lpac_submit = kgsl_lpac_submit,
+      .gfx_submit_with_lpac_wait = kgsl_queue_submit_impl,
       .queue_wait_fence = kgsl_queue_wait_fence,
       .sparse_vma_init = kgsl_sparse_vma_init,
       .sparse_vma_finish = kgsl_sparse_vma_finish,

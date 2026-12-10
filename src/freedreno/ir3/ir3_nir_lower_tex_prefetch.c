@@ -6,6 +6,8 @@
 #include "ir3_nir.h"
 
 #include "util/u_vector.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 /**
  * A pass which detects tex instructions which are candidate to be executed
@@ -35,6 +37,23 @@ coord_offset(nir_def *ssa, gl_system_value *bary_type)
 
    if (parent_instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(parent_instr);
+
+      static int s_chase = -1;
+      if (s_chase < 0) {
+         const char *cv = getenv("TU_PREFETCH_CHASE");
+         s_chase = (cv && cv[0] == '1') ? 1 : 0;
+      }
+      if (s_chase && (alu->op == nir_op_mov || alu->op == nir_op_f2f32)) {
+         int src_off = coord_offset(alu->src[0].src.ssa, bary_type);
+         if (src_off < 0)
+            return -1;
+         unsigned base_swiz = alu->src[0].swizzle[0];
+         for (unsigned i = 1; i < ssa->num_components; i++) {
+            if (alu->src[0].swizzle[i] != base_swiz + i)
+               return -1;
+         }
+         return src_off + (int)base_swiz;
+      }
 
       if (alu->op != nir_op_vec2)
          return -1;
@@ -164,33 +183,66 @@ lower_tex_prefetch_block(nir_block *block, ir3_prefetch_state *state)
       if (instr->type != nir_instr_type_tex)
          continue;
 
+      static int s_pfa = -1;
+      static FILE *s_pff = NULL;
+      if (s_pfa < 0) {
+         const char *v = getenv("TU_PREFETCH_AUDIT");
+         s_pfa = (v && v[0] == '1') ? 1 : 0;
+         if (s_pfa) s_pff = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/prefetch_audit.tsv", "w");
+      }
+      static int s_pf_txl0 = -1;
+      if (s_pf_txl0 < 0) {
+         const char *ev = getenv("TU_PREFETCH_TXL0");
+         s_pf_txl0 = (ev && ev[0] == '1') ? 1 : 0;
+      }
       nir_tex_instr *tex = nir_instr_as_tex(instr);
-      if (tex->op != nir_texop_tex)
+      bool is_txl0 = false;
+      if (tex->op == nir_texop_txl && s_pf_txl0) {
+         int lidx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+         if (lidx >= 0 && nir_src_is_const(tex->src[lidx].src) &&
+             nir_src_as_float(tex->src[lidx].src) == 0.0f) {
+            is_txl0 = true;
+         }
+      }
+      if (tex->op != nir_texop_tex && !is_txl0) {
+         if (s_pff) { fprintf(s_pff, "rej_op=%d\n", (int)tex->op); fflush(s_pff); }
          continue;
+      }
 
-      if (has_src(tex, nir_tex_src_bias) || has_src(tex, nir_tex_src_lod) ||
+      if (has_src(tex, nir_tex_src_bias) || (!is_txl0 && has_src(tex, nir_tex_src_lod)) ||
           has_src(tex, nir_tex_src_comparator) ||
           has_src(tex, nir_tex_src_projector) ||
           has_src(tex, nir_tex_src_offset) || has_src(tex, nir_tex_src_ddx) ||
           has_src(tex, nir_tex_src_ddy) || has_src(tex, nir_tex_src_ms_index) ||
           has_src(tex, nir_tex_src_texture_offset) ||
-          has_src(tex, nir_tex_src_sampler_offset))
+          has_src(tex, nir_tex_src_sampler_offset)) {
+         if (s_pff) { fprintf(s_pff, "rej_src\n"); fflush(s_pff); }
          continue;
+      }
 
       /* only prefetch for simple 2d tex fetch case */
       if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
-          tex->is_sparse)
+          tex->is_sparse) {
+         if (s_pff) { fprintf(s_pff, "rej_dim=%d_arr=%d\n", (int)tex->sampler_dim, tex->is_array); fflush(s_pff); }
          continue;
+      }
 
-      if (!ok_tex_samp(tex))
+      if (!ok_tex_samp(tex)) {
+         if (s_pff) { fprintf(s_pff, "rej_texsamp_bindless=%d\n", has_src(tex, nir_tex_src_texture_handle)); fflush(s_pff); }
          continue;
+      }
 
       int idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
       /* First source should be the sampling coordinate. */
       nir_tex_src *coord = &tex->src[idx];
 
       gl_system_value bary_type;
-      if (ir3_nir_coord_offset(coord->src.ssa, &bary_type) >= 0) {
+      int coff = ir3_nir_coord_offset(coord->src.ssa, &bary_type);
+      if (s_pff) {
+         fprintf(s_pff, "%s_parent=%d\n", coff >= 0 ? "OK" : "rej_coord", (int)nir_def_instr(coord->src.ssa)->type);
+         fflush(s_pff);
+      }
+      if (coff >= 0) {
          enum ir3_bary bary = bary_type - SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL;
          state->per_bary_candidates[bary]++;
 
@@ -271,6 +323,9 @@ ir3_nir_lower_tex_prefetch(nir_shader *shader,
       tex_prefetch_candidate *candidate;
       u_vector_foreach(candidate, &state.candidates) {
          if (candidate->bary == chosen_bary) {
+            int lidx = nir_tex_instr_src_index(candidate->tex, nir_tex_src_lod);
+            if (lidx >= 0)
+               nir_tex_instr_remove_src(candidate->tex, lidx);
             candidate->tex->op = nir_texop_tex_prefetch;
          }
       }

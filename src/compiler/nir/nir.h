@@ -7516,6 +7516,7 @@ typedef struct nir_opt_preamble_options {
     * automatically included by the pass.
     */
    nir_instr_filter_cb avoid_instr_cb;
+   nir_instr_filter_cb disallow_move_cb;
 
    const void *cb_data;
 } nir_opt_preamble_options;

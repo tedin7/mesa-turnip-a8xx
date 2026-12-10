@@ -124,6 +124,19 @@ struct tu_shader
          bool read_only_input_attachments;
       } fs;
    };
+
+   /* PONS v122 C1 (TU_FUSE_CAS, default off): fusion bookkeeping.
+    * pons_c1      = struct pons_c1_fs_ext * on the tonemap FS (0548),
+    * pons_c1_kind = 1 on the CAS compute shader (0547). */
+   void *pons_c1;
+   uint8_t pons_c1_kind;
+   /* PONS v127 C2 (TU_FUSE_BLOOM, default off): struct pons_c2_fs_ext * on the
+    * bloom upsample (6b5fcec3, producer) and bloom composite (fadeed33,
+    * consumer) FS. */
+   void *pons_c2;
+   /* PONS v128 C4 (TU_FUSE_COPY, default off): 1 on the 1:1 copy FS
+    * (fs.7757ee30), tagged at pipeline creation; nothing else changes. */
+   uint8_t pons_c4_kind;
 };
 
 struct tu_shader_key {
@@ -221,6 +234,12 @@ template <chip CHIP>
 void
 tu6_emit_fs(struct tu_cs *cs, const struct ir3_shader_variant *fs);
 
+template <chip CHIP>
+void
+tu_emit_global_cs_config(struct tu_cs *cs,
+                         const struct ir3_shader_variant *v,
+                         uint64_t binary_iova);
+
 void
 tu_lower_nir(struct tu_device *dev,
              nir_shader *nir,
@@ -274,5 +293,113 @@ tu_destroy_empty_shaders(struct tu_device *device);
 void
 tu_shader_destroy(struct tu_device *dev,
                   struct tu_shader *shader);
+
+/* PONS v122 C1: CAS (0547_cs) -> tonemap (0548_fs) fusion, see c1_howto.md */
+struct tu_program_state;
+int pons_c1_mode(void);
+int pons_c1_variant_wanted(void);
+bool pons_c1_log_on(void);
+unsigned pons_c1_set_idx(struct tu_device *dev);
+bool pons_c1_spirv_has(const VkPipelineShaderStageCreateInfo *si, bool cs);
+bool pons_c1_nir_is_tonemap(const nir_shader *nir);
+bool pons_c1_need_compile_fs(const struct tu_shader *fs);
+bool pons_c1_need_compile_cs(void);
+void *pons_c1_detach(struct tu_shader *s);
+void pons_c1_attach(struct tu_device *dev, struct tu_shader *s, void *ext);
+void pons_c1_ext_free(struct tu_device *dev, void *ext);
+/* PONS v126: the fused variant is per (set, bindless descriptor index) of the
+ * CAS output in the tonemap FS (DXVK's merged and GPL independent-sets
+ * layouts put it in different places; found at draw time) and per variant. */
+const struct tu_program_state *
+pons_c1_fused_program(struct tu_device *dev, struct tu_shader *fs, int variant,
+                      unsigned tex_set, unsigned tex_desc,
+                      struct tu_shader *const *bound, struct tu_shader **fused_out,
+                      const char **why);
+/* layout the tonemap FS was compiled with: "independent" (a NULL set layout,
+ * i.e. GPL independent sets) or "merged"; *nsets = its set count */
+const char *pons_c1_fs_layout(const struct tu_shader *fs, unsigned *nsets);
+
+/* PONS v127: the DXVK shader name ("fs.<32 hex>") is in the SPIR-V */
+bool pons_fuse_spirv_has(const VkPipelineShaderStageCreateInfo *si, const char *name);
+
+/* PONS v127 C2: bloom upsample (6b5fcec3 @ full res) -> bloom composite
+ * (fadeed33, 0546) fusion, see c2_howto.md */
+int pons_c2_mode(void);
+unsigned pons_c2_rb(void);
+bool pons_c2_log_on(void);
+bool pons_c2_probe_on(void);
+unsigned pons_c2_set_idx(struct tu_device *dev);
+int pons_c2_spirv_kind(const VkPipelineShaderStageCreateInfo *si);
+int pons_c2_nir_kind(const nir_shader *nir);
+bool pons_c2_need_compile(const struct tu_shader *fs);
+void *pons_c2_detach(struct tu_shader *s);
+void pons_c2_attach(struct tu_device *dev, struct tu_shader *s, void *ext);
+void pons_c2_ext_free(struct tu_device *dev, void *ext);
+/* kind (0 none, 1 producer, 2 consumer), capture id, mask of the descriptor
+ * sets its NIR reads (PONS v127c; bit 31: a set index >= 31), layout */
+int pons_c2_fs_info(const struct tu_shader *fs, uint64_t *id, uint32_t *set_mask,
+                    bool *indep);
+/* PONS v127c: where the fused consumer reads each descriptor set of the
+ * producer: one bindless slot per producer set, packed 4 bits per set
+ * (sets 0..7); PONS_C2_NO_SLOT: no slot (the producer must not read it). */
+#define PONS_C2_NO_SLOT 0xfu
+static inline unsigned
+pons_c2_slot(uint32_t slots, unsigned set)
+{
+   return set < 8 ? (slots >> (4 * set)) & 0xfu : PONS_C2_NO_SLOT;
+}
+/* the bindless slots of a slot map, as a mask */
+static inline uint32_t
+pons_c2_slot_mask(uint32_t slots)
+{
+   uint32_t m = 0;
+   for (unsigned s = 0; s < 8; s++) {
+      if (pons_c2_slot(slots, s) != PONS_C2_NO_SLOT)
+         m |= 1u << pons_c2_slot(slots, s);
+   }
+   return m;
+}
+/* "0->5,1->6": producer set -> bindless slot */
+static inline const char *
+pons_c2_slots_str(uint32_t slots, char *buf, size_t n)
+{
+   size_t l = 0;
+   buf[0] = 0;
+   for (unsigned s = 0; s < 8 && l + 8 < n; s++) {
+      if (pons_c2_slot(slots, s) != PONS_C2_NO_SLOT)
+         l += (size_t) snprintf(buf + l, n - l, "%s%u->%u", l ? "," : "", s,
+                                pons_c2_slot(slots, s));
+   }
+   return buf;
+}
+/* fused (probe == false) or G2 probe consumer for the producer capture
+ * prod_id, with the producer RT read at (tex_set, tex_desc) and producer set
+ * s read through bindless slot pons_c2_slot(slots, s) (PONS v127c) */
+const struct tu_program_state *
+pons_c2_fused_program(struct tu_device *dev, struct tu_shader *fs, uint64_t prod_id,
+                      unsigned tex_set, unsigned tex_desc, uint32_t slots, bool probe,
+                      struct tu_shader *const *bound, struct tu_shader **fused_out,
+                      const char **why);
+
+/* PONS v130 C2b: MB#2 (fs.98748a8e, capture kind 3) spliced into the C2-fused
+ * bloom composite as well, see c2b.md.  TU_FUSE_MB=1 safe, 2 aggressive (MB
+ * draw skipped, needs TU_FUSE_BLOOM=2), 9 G2; 0 (default) or C2 off: off. */
+int pons_c2b_mode(void);
+bool pons_c2b_log_on(void);
+bool pons_c2b_probe_on(void);
+/* C2's fused consumer (bloom producer prod_id, RT at (tex_set, tex_desc),
+ * slots) + the MB producer mb_id, its RT read at (mb_set, mb_desc), its sets
+ * at mb_slots; mb_probe: the MB read is kept, colour = enc(Q - T) (G2) */
+const struct tu_program_state *
+pons_c2b_fused_program(struct tu_device *dev, struct tu_shader *fs, uint64_t prod_id,
+                       unsigned tex_set, unsigned tex_desc, uint32_t slots,
+                       uint64_t mb_id, unsigned mb_set, unsigned mb_desc, uint32_t mb_slots,
+                       bool mb_probe, struct tu_shader *const *bound,
+                       struct tu_shader **fused_out, const char **why);
+
+/* PONS v128 C4: 1:1 copy (fs.7757ee30) elision, see c4_howto.md */
+int pons_c4_mode(void);
+bool pons_c4_log_on(void);
+bool pons_c4_is_copy_fs(const VkPipelineShaderStageCreateInfo *si, const nir_shader *nir);
 
 #endif /* TU_SHADER_H */

@@ -328,6 +328,30 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
          compiler->delay_slots.alu_to_alu = 2;
          compiler->delay_slots.non_alu = 5;
          compiler->delay_slots.cat3_src2_read = 1;
+      } else if (compiler->gen >= 8) {
+         const char *d = getenv("IR3_A8XX_DELAY");
+         if (d && strcmp(d, "251") == 0) {
+            compiler->delay_slots.alu_to_alu = 2;
+            compiler->delay_slots.non_alu = 5;
+            compiler->delay_slots.cat3_src2_read = 1;
+         } else if (d && strcmp(d, "141") == 0) {
+            compiler->delay_slots.alu_to_alu = 1;
+            compiler->delay_slots.non_alu = 4;
+            compiler->delay_slots.cat3_src2_read = 1;
+         } else if (d) {
+            unsigned a = 0, n = 0, c = 0;
+            if (sscanf(d, "%u,%u,%u", &a, &n, &c) == 3 && a <= 6 && n <= 8 && c <= 4) {
+               compiler->delay_slots.alu_to_alu = a;
+               compiler->delay_slots.non_alu = n;
+               compiler->delay_slots.cat3_src2_read = c;
+            }
+         }
+         mesa_logi("IR3_A8XX_DELAY gen=%u -> alu=%u non_alu=%u cat3=%u (env=%s)",
+                   compiler->gen,
+                   compiler->delay_slots.alu_to_alu,
+                   compiler->delay_slots.non_alu,
+                   compiler->delay_slots.cat3_src2_read,
+                   d ? d : "(default)");
       }
    } else {
       compiler->max_const_pipeline = 512;
@@ -464,6 +488,15 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
    compiler->nir_options.support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES);
    compiler->nir_options.max_offset_shift = ir3_nir_max_offset_shift;
    compiler->nir_options.cb_data = compiler;
+
+   {
+      const char *eu = getenv("TU_MAX_UNROLL");
+      if (eu && eu[0] >= '0' && eu[0] <= '9') {
+         int val = atoi(eu);
+         if (val >= 0 && val <= 64)
+            compiler->nir_options.max_unroll_iterations = (unsigned)val;
+      }
+   }
 
    if (!options->disable_cache)
       ir3_disk_cache_init(compiler);

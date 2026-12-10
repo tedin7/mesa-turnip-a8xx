@@ -117,8 +117,14 @@ instr_cost(nir_instr *instr, const void *data)
       case nir_op_flog2:
       case nir_op_fexp2:
       case nir_op_fsin:
-      case nir_op_fcos:
-         return 4 * components;
+      case nir_op_fcos: {
+         static int s_popt = -1;
+         if (s_popt < 0) {
+            const char *v = getenv("TU_PREAMBLE_OPT");
+            s_popt = (v && v[0] == '1') ? 1 : 0;
+         }
+         return (s_popt ? 10 : 4) * components;
+      }
 
       /* Instructions that become src modifiers. Note for conversions this is
        * really an approximation.
@@ -174,8 +180,16 @@ instr_cost(nir_instr *instr, const void *data)
          }
 
          if (const_ubo && nir_src_is_const(intrin->src[1]) &&
-             ir3_nir_is_prefetchable(intrin))
+             ir3_nir_is_prefetchable(intrin)) {
+            static int s_popt_ubo = -1;
+            if (s_popt_ubo < 0) {
+               const char *v = getenv("TU_PREAMBLE_OPT");
+               s_popt_ubo = (v && v[0] == '1') ? 1 : 0;
+            }
+            if (s_popt_ubo && nir_src_as_uint(intrin->src[1]) >= 256u)
+               return 6;
             return 0;
+         }
 
          /* TODO: get actual numbers for ldc */
          return 8;
@@ -267,6 +281,84 @@ rewrite_cost(nir_def *def, const void *data)
    return mov_needed ? def->num_components : 0;
 }
 
+static int
+pons_early_preamble_mode(void)
+{
+   static int en = -1;
+   if (en < 0) {
+      const char *v = getenv("TU_EARLY_PREAMBLE");
+      en = (v && v[0] >= 49 && v[0] <= 53) ? (v[0] - 48) : 0;
+   }
+   return en;
+}
+
+static bool
+pons_disallow_move(const nir_instr *instr, const void *data)
+{
+   const struct ir3_shader_variant *v = data;
+   if (!v->compiler->info->props.has_early_preamble)
+      return false;
+
+   static int s_ep_safe = -1;
+   if (s_ep_safe < 0) {
+      const char *ev = getenv("TU_EARLY_PRE_SAFE");
+      s_ep_safe = (ev && ev[0] >= '1' && ev[0] <= '2') ? (ev[0] - '0') : 0;
+   }
+   if (s_ep_safe >= 1 && v->type == MESA_SHADER_FRAGMENT) {
+      if (instr->type == nir_instr_type_tex)
+         return true;
+      if (s_ep_safe >= 2 && instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_has_access(intrin) &&
+             !(nir_intrinsic_access(intrin) & ACCESS_CAN_SPECULATE))
+            return true;
+      }
+      return false;
+   }
+
+   int mode = pons_early_preamble_mode();
+   if (mode <= 0)
+      return false;
+
+   /* Mode 3: FS only; Mode 4: FS + VS; Mode 5: ALL stages.
+    * CRITICAL: NEVER disallow bindless_resource_ir3 (which is a no-op descriptor
+    * handle needed by every load_ubo)! Only disallow cat5/GPR-writing ops so
+    * 100% of UBO loads & uniform ALU stay inside HLSQ early preamble! */
+   if (mode == 3 && v->type != MESA_SHADER_FRAGMENT)
+      return false;
+   if (mode == 4 && v->type != MESA_SHADER_FRAGMENT && v->type != MESA_SHADER_VERTEX)
+      return false;
+
+   /* cat5 (tex / txs / getinfo / getsize / saml) writes a vector GPR, killing early_preamble */
+   if (instr->type == nir_instr_type_tex)
+      return true;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+      if (mode <= 2 && intrin->intrinsic == nir_intrinsic_bindless_resource_ir3)
+         return true;
+      /* Non-speculatable loads force can_speculate_preamble = false */
+      if (nir_intrinsic_has_access(intrin) &&
+          !(nir_intrinsic_access(intrin) & ACCESS_CAN_SPECULATE))
+         return true;
+      switch (intrin->intrinsic) {
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_load_ssbo_ir3:
+      case nir_intrinsic_get_ssbo_size:
+      case nir_intrinsic_image_load:
+      case nir_intrinsic_bindless_image_load:
+      case nir_intrinsic_image_size:
+      case nir_intrinsic_bindless_image_size:
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_global_offset:
+         return true;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
 static bool
 avoid_instr(const nir_instr *instr, const void *data)
 {
@@ -294,6 +386,11 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
 
    if (max_size == 0)
       return false;
+   {
+      const char *epv = getenv("TU_EARLY_PREAMBLE");
+      if (epv && epv[0] == '2' && v->type == MESA_SHADER_FRAGMENT && max_size > 192)
+         max_size = 192;
+   }
 
    nir_opt_preamble_options options = {
       .drawid_uniform = true,
@@ -303,6 +400,7 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
       .preamble_storage_size[nir_preamble_class_general] = max_size,
       .instr_cost_cb = instr_cost,
       .avoid_instr_cb = avoid_instr,
+      .disallow_move_cb = pons_disallow_move,
       .rewrite_cost_cb = rewrite_cost,
       .cb_data = v,
    };

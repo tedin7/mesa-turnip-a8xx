@@ -174,3 +174,12 @@ test('ir3_delay_test',
   ),
   suite: ['freedreno'],
 )
+
+executable(
+  'ir3_yardstick',
+  'ir3_yardstick.c',
+  link_with: [libfreedreno_ir3],
+  dependencies: [idep_libir3decode, idep_mesautil, idep_nir],
+  include_directories: [inc_freedreno, inc_include, inc_src],
+  build_by_default: false,
+)

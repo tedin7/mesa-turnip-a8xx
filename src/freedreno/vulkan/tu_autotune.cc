@@ -1036,12 +1036,14 @@ struct tu_autotune::rp_history {
  public:
    uint64_t hash; /* The hash of the renderpass, just for debug output. */
    uint32_t duplicates; /* The amount of times we've seen this RP, used for identifying repeated RPs. */
+   char prof_meta[160];
 
    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
    std::atomic<uint64_t> last_use_ts;  /* Last time a reference was dropped, in monotonic nanoseconds. */
 
    rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
    {
+      prof_meta[0] = '\0';
    }
 
    /** Bandwidth Estimation Algorithm **/
@@ -1151,9 +1153,15 @@ struct tu_autotune::rp_history {
              * scenario for autotune performance, since we know the optimal decisions.
              */
 
-            if (sysmem_ema.count < 1) {
+            static uint64_t s_imm_min = 0;
+            if (__builtin_expect(s_imm_min == 0, 0)) {
+               const char *v = getenv("TU_AT_IMM_MIN");
+               int n = (v && v[0] >= '1' && v[0] <= '9') ? (v[0] - '0') : 1;
+               s_imm_min = (uint64_t)n;
+            }
+            if (sysmem_ema.count < s_imm_min && sysmem_ema.count <= gmem_ema.count) {
                sysmem_prob = PROBABILITY_MAX;
-            } else if (gmem_ema.count < 1) {
+            } else if (gmem_ema.count < s_imm_min) {
                sysmem_prob = 0;
             } else {
                sysmem_prob = gmem_ema.get() < sysmem_ema.get() ? 0 : PROBABILITY_MAX;
@@ -1231,6 +1239,31 @@ struct tu_autotune::rp_history {
                            " us (%" PRIu64 " samples) = sysmem_probability: %" PRIu32 " locked: %u",
                            history.hash, immediate ? "-imm" : "", ticks_to_us(gmem_ema.get()), gmem_ema.count,
                            ticks_to_us(sysmem_ema.get()), sysmem_ema.count, sysmem_prob, locked);
+         {
+            static int s_at_prof = -1;
+            static FILE *s_at_f = NULL;
+            if (__builtin_expect(s_at_prof < 0, 0)) {
+               const char *v = getenv("TU_GPU_PROF");
+               s_at_prof = (v && (v[0] == '1' || v[0] == '2')) ? (v[0] - '0') : 0;
+               if (s_at_prof) {
+                  s_at_f = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/gpu_prof_rp.tsv", "w");
+                  if (s_at_f) {
+                     fprintf(s_at_f, "hash\tgmem_us\tgmem_n\tsysmem_us\tsysmem_n\tsys_prob\tlocked\tmeta\n");
+                     fflush(s_at_f);
+                  }
+               }
+            }
+            if (__builtin_expect(s_at_prof >= 1 && s_at_f != NULL, 0)) {
+               uint64_t tot = gmem_ema.count + sysmem_ema.count;
+               if (tot <= 10 || (tot & 31u) == 0u || locked) {
+                  fprintf(s_at_f, "%016" PRIx64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%u\t%u\t%s\n",
+                          history.hash, ticks_to_us(gmem_ema.get()), gmem_ema.count,
+                          ticks_to_us(sysmem_ema.get()), sysmem_ema.count, sysmem_prob, locked ? 1u : 0u,
+                          history.prof_meta);
+                  fflush(s_at_f);
+               }
+            }
+         }
       }
 
     public:
@@ -1912,6 +1945,170 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
    bool can_early_return = !config.test(mod_flag::PREEMPT_OPTIMIZE);
    const char *early_return_reason = nullptr;
    auto early_return_mode = [&]() -> std::optional<render_mode> {
+      {
+         static int pons_no_big_gmem = -1;
+         if (pons_no_big_gmem < 0) {
+            const char *nv = getenv("TU_AT_NO_BIG_GMEM");
+            pons_no_big_gmem = (nv && nv[0] >= 49 && nv[0] <= 52) ? (nv[0] - 48) : 0;
+         }
+         if (pons_no_big_gmem > 0 && pass && pass->subpass_count > 0 && framebuffer) {
+            uint64_t fb_px = (uint64_t)framebuffer->width * framebuffer->height;
+            uint32_t max_colors = 0;
+            for (uint32_t s = 0; s < pass->subpass_count; s++)
+               if (pass->subpasses[s].color_count > max_colors)
+                  max_colors = pass->subpasses[s].color_count;
+            if (fb_px >= 2000000ULL && max_colors >= 4) {
+               static int pons_gbuf_gmem = -1;
+               if (pons_gbuf_gmem < 0) {
+                  const char *gv = getenv("TU_AT_GBUF_GMEM");
+                  pons_gbuf_gmem = (gv && gv[0] == '1') ? 1 : 0;
+               }
+               if (pons_gbuf_gmem && pass->gmem_pixels[0] > 0) {
+                  early_return_reason = "TU_AT_GBUF_GMEM(>=2MP_4+MRT->GMEM)";
+                  return render_mode::GMEM;
+               }
+               early_return_reason = "TU_AT_NO_BIG_GMEM(>=2MP_4+MRT->SYSMEM)";
+               return render_mode::SYSMEM;
+            }
+            if (pons_no_big_gmem == 4 && fb_px >= 2000000ULL && max_colors == 1 &&
+                rp_state->drawcall_count >= 8 && pass->gmem_pixels[0] > 0 &&
+                fb_px <= (uint64_t)pass->gmem_pixels[0] * 4ULL) {
+               bool has_depth = false;
+               for (uint32_t a = 0; a < pass->attachment_count; a++)
+                  if (vk_format_has_depth(pass->attachments[a].format)) has_depth = true;
+               if (!has_depth) {
+                  early_return_reason = "TU_AT_NO_BIG_GMEM=4(>=2MP_c1_d0_8+dr->GMEM)";
+                  return render_mode::GMEM;
+               }
+            }
+            if (pons_no_big_gmem == 3 && fb_px >= 2000000ULL && max_colors == 1 &&
+                rp_state->drawcall_count >= 4 && pass->gmem_pixels[0] > 0 &&
+                fb_px <= (uint64_t)pass->gmem_pixels[0] * 10ULL) {
+               bool has_depth = false;
+               for (uint32_t a = 0; a < pass->attachment_count; a++)
+                  if (vk_format_has_depth(pass->attachments[a].format)) has_depth = true;
+               if (has_depth) {
+                  if (rp_state->pons_first_fs_dwords >= 6000u || rp_state->drawcall_count <= 20) {
+                     early_return_reason = "TU_AT_NO_BIG_GMEM=3(>=2MP_c1_d1_heavy_or_<=20dr->GMEM)";
+                     return render_mode::GMEM;
+                  } else {
+                     early_return_reason = "TU_AT_NO_BIG_GMEM=3(>=2MP_c1_d1_light_>20dr->SYSMEM)";
+                     return render_mode::SYSMEM;
+                  }
+               }
+            }
+            if (pons_no_big_gmem == 2 && fb_px >= 2000000ULL && pass->gmem_pixels[0] > 0 &&
+                fb_px > (uint64_t)pass->gmem_pixels[0] * 10ULL) {
+               early_return_reason = "TU_AT_NO_BIG_GMEM=2(>10tiles->SYSMEM)";
+               return render_mode::SYSMEM;
+            }
+         }
+      }
+      static int pons_hybrid = -1;
+      if (pons_hybrid < 0) {
+         const char *hv = getenv("TU_PONS_HYBRID");
+         pons_hybrid = (hv && hv[0] >= '1' && hv[0] <= '9') ? (hv[0] - '0') : 0;
+      }
+      if (pons_hybrid > 0 && pass && pass->subpass_count > 0) {
+         uint32_t max_colors = 0;
+         for (uint32_t s = 0; s < pass->subpass_count; s++)
+            if (pass->subpasses[s].color_count > max_colors)
+               max_colors = pass->subpasses[s].color_count;
+         uint64_t fb_px = framebuffer ? ((uint64_t)framebuffer->width * framebuffer->height) : 0;
+         uint64_t gmem_px = pass->gmem_pixels[0];
+         /* Mode 1: 1-2 MRT & depth-only -> GMEM, >=3 MRT -> SYSMEM
+          * Mode 2: 1-2 MRT -> GMEM, depth-only & >=3 MRT -> SYSMEM
+          * Mode 3: any RP with <=2 colors fitting in <=2 GMEM tiles -> GMEM, else SYSMEM */
+         if (pons_hybrid <= 5 && max_colors >= 4) {
+            early_return_reason = "TU_PONS_HYBRID(4+MRT->SYSMEM)";
+            return render_mode::SYSMEM;
+         }
+         if (pons_hybrid == 1) {
+            if (max_colors <= 2) {
+               early_return_reason = "TU_PONS_HYBRID=1(<=2MRT/shadow->GMEM)";
+               return render_mode::GMEM;
+            }
+            early_return_reason = "TU_PONS_HYBRID=1(3MRT->SYSMEM)";
+            return render_mode::SYSMEM;
+         } else if (pons_hybrid == 2) {
+            if (max_colors >= 1 && max_colors <= 2) {
+               early_return_reason = "TU_PONS_HYBRID=2(1-2MRT->GMEM)";
+               return render_mode::GMEM;
+            }
+            early_return_reason = "TU_PONS_HYBRID=2(shadow/3MRT->SYSMEM)";
+            return render_mode::SYSMEM;
+         } else if (pons_hybrid == 3) {
+            if (max_colors <= 2 && gmem_px > 0 && fb_px > 0 && fb_px <= gmem_px * 2) {
+               early_return_reason = "TU_PONS_HYBRID=3(<=2tiles->GMEM)";
+               return render_mode::GMEM;
+            }
+            early_return_reason = "TU_PONS_HYBRID=3(>2tiles->SYSMEM)";
+            return render_mode::SYSMEM;
+         } else if (pons_hybrid == 4) {
+            if (max_colors == 0 && rp_state->drawcall_count >= 4) {
+               early_return_reason = "TU_PONS_HYBRID=4(depth-only->GMEM)";
+               return render_mode::GMEM;
+            }
+            early_return_reason = "TU_PONS_HYBRID=4(color->SYSMEM)";
+            return render_mode::SYSMEM;
+         } else if (pons_hybrid == 5) {
+            if (max_colors <= 1 && rp_state->drawcall_count >= 1) {
+               early_return_reason = "TU_PONS_HYBRID=5(<=1MRT->GMEM)";
+               return render_mode::GMEM;
+            }
+            early_return_reason = "TU_PONS_HYBRID=5(>=2MRT->SYSMEM)";
+            return render_mode::SYSMEM;
+         } else if (pons_hybrid == 6) {
+            /* Selective GMEM ONLY on 1280x904 6-MRT G-buffer (4.27ms pass!) */
+            if (fb_px >= 900000 && max_colors >= 4 && rp_state->drawcall_count >= 10) {
+               early_return_reason = "TU_PONS_HYBRID=6(6MRT->GMEM)";
+               return render_mode::GMEM;
+            }
+            early_return_reason = "TU_PONS_HYBRID=6(other->SYSMEM)";
+            return render_mode::SYSMEM;
+         } else if (pons_hybrid == 7) {
+            /* Selective GMEM ONLY on 1280x904 multi-draw 1-color translucent/dust passes */
+            if (fb_px >= 900000 && max_colors == 1 && rp_state->drawcall_count >= 5) {
+               early_return_reason = "TU_PONS_HYBRID=7(1MRT_multi->GMEM)";
+               return render_mode::GMEM;
+            }
+            early_return_reason = "TU_PONS_HYBRID=7(other->SYSMEM)";
+            return render_mode::SYSMEM;
+         } else if (pons_hybrid == 8) {
+            /* Selective GMEM on BOTH 6-MRT G-buffer AND 1280x904 multi-draw 1-color translucent */
+            if (fb_px >= 900000 && ((max_colors >= 4 && rp_state->drawcall_count >= 10) ||
+                                    (max_colors == 1 && rp_state->drawcall_count >= 5))) {
+               early_return_reason = "TU_PONS_HYBRID=8(6MRT+trans->GMEM)";
+               return render_mode::GMEM;
+            }
+            early_return_reason = "TU_PONS_HYBRID=8(other->SYSMEM)";
+            return render_mode::SYSMEM;
+         } else if (pons_hybrid == 9) {
+            /* Wave 13 P1: exact 1-bin zero-binning GMEM for clear+store 1-MRT passes (bucket b: 2,017ms)
+             * AND 1-2 bin GMEM for clear+store depth-only shadow passes (bucket f: 347ms);
+             * keep 6-MRT G-Buffer (loadCPP=26) and tiny load+store passes (bucket c) in SYSMEM! */
+            uint32_t load_cpp = 0, clear_cpp = 0;
+            bool has_depth = false;
+            for (uint32_t a = 0; a < pass->attachment_count; a++) {
+               const struct tu_render_pass_attachment *att = &pass->attachments[a];
+               if (att->load) load_cpp += att->cpp;
+               if (att->clear_mask) clear_cpp += att->cpp;
+               if (vk_format_has_depth(att->format)) has_depth = true;
+            }
+            if (load_cpp == 0 && clear_cpp > 0 && fb_px > 0 && gmem_px > 0) {
+               if (max_colors == 1 && !has_depth && fb_px <= gmem_px && rp_state->drawcall_count >= 2) {
+                  early_return_reason = "TU_PONS_HYBRID=9(1bin_1MRT->GMEM)";
+                  return render_mode::GMEM;
+               }
+               if (max_colors == 0 && has_depth && fb_px <= gmem_px * 2 && rp_state->drawcall_count >= 4) {
+                  early_return_reason = "TU_PONS_HYBRID=9(shadow->GMEM)";
+                  return render_mode::GMEM;
+               }
+            }
+            early_return_reason = "TU_PONS_HYBRID=9(other->SYSMEM)";
+            return render_mode::SYSMEM;
+         }
+      }
       if (config.test(mod_flag::BIG_GMEM) && rp_state->drawcall_count >= 10) {
          early_return_reason = "TU_AUTOTUNE_FLAGS=big_gmem";
          return render_mode::GMEM;
@@ -1928,6 +2125,38 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
    }();
 
    if (can_early_return && early_return_mode) {
+      static int s_rpa = -1;
+      static FILE *s_rpf = NULL;
+      static uint64_t s_rp_cnt = 0;
+      if (s_rpa < 0) {
+         const char *v = getenv("TU_RP_AUDIT");
+         s_rpa = (v && v[0] == '1') ? 1 : 0;
+         if (s_rpa) {
+            s_rpf = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/rp_audit.tsv", "w");
+            if (s_rpf) fprintf(s_rpf, "rp_idx\tw\th\tmax_colors\thas_depth\tdraws\tgmem_px\tmode\treason\n");
+         }
+      }
+      if (s_rpa && s_rpf) {
+         uint64_t idx = __sync_add_and_fetch(&s_rp_cnt, 1);
+         if (idx >= 3000 && idx < 3300) {
+            uint32_t mc = 0; bool hd = false;
+            if (pass) {
+               for (uint32_t si = 0; si < pass->subpass_count; si++) {
+                  if (pass->subpasses[si].color_count > mc) mc = pass->subpasses[si].color_count;
+                  if (pass->subpasses[si].depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) hd = true;
+               }
+            }
+            fprintf(s_rpf, "%llu\t%u\t%u\t%u\t%d\t%u\t%u\t%s\t%s\n",
+                    (unsigned long long)idx,
+                    framebuffer ? framebuffer->width : 0,
+                    framebuffer ? framebuffer->height : 0,
+                    mc, hd ? 1 : 0, rp_state->drawcall_count,
+                    pass ? pass->gmem_pixels[0] : 0,
+                    render_mode_str(*early_return_mode),
+                    early_return_reason ? early_return_reason : "");
+            fflush(s_rpf);
+         }
+      }
       at_log_base_h("%" PRIu32 " draw calls, using %s (early)",
                     key_opt ? key_opt->hash : rp_key(pass, framebuffer, cmd_buffer).hash, rp_state->drawcall_count,
                     render_mode_str(*early_return_mode));
@@ -1942,6 +2171,35 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
 
    rp_history_handle history_handle = find_or_create_rp_history(key);
    rp_history &history = *history_handle;
+   {
+      static int s_meta_prof = -1;
+      if (__builtin_expect(s_meta_prof < 0, 0)) {
+         const char *v = getenv("TU_GPU_PROF");
+         s_meta_prof = (v && v[0] == '2') ? 1 : 0;
+      }
+      if (__builtin_expect(s_meta_prof == 1 && history.prof_meta[0] == '\0' && pass && framebuffer, 0)) {
+         uint32_t col_cnt = 0, ld_m = 0, st_m = 0, cl_m = 0;
+         uint32_t fmts[5] = {0,0,0,0,0};
+         for (uint32_t ai = 0; ai < pass->attachment_count && ai < 8; ai++) {
+            const struct tu_render_pass_attachment *a = &pass->attachments[ai];
+            if (a->load) ld_m |= (1u << ai);
+            if (a->store) st_m |= (1u << ai);
+            if (a->clear_mask) cl_m |= (1u << ai);
+            if (ai < 5) fmts[ai] = (uint32_t)a->format;
+         }
+         bool hd = false;
+         for (uint32_t si = 0; si < pass->subpass_count; si++) {
+            if (pass->subpasses[si].color_count > col_cnt) col_cnt = pass->subpasses[si].color_count;
+            if (pass->subpasses[si].depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) hd = true;
+         }
+         snprintf(history.prof_meta, sizeof(history.prof_meta),
+                  "%ux%u att=%u col=%u d=%d sp=%u fmt=%u,%u,%u,%u,%u ld=%x st=%x clr=%x gpx=%u dr=%u",
+                  framebuffer->width, framebuffer->height, pass->attachment_count, col_cnt,
+                  hd ? 1 : 0, pass->subpass_count,
+                  fmts[0], fmts[1], fmts[2], fmts[3], fmts[4],
+                  ld_m, st_m, cl_m, pass->gmem_pixels[0], rp_state->drawcall_count);
+      }
+   }
    if (config.test(mod_flag::PREEMPT_OPTIMIZE)) {
       if (!latency_info && !key_opt)
          latency_info = get_rp_latency_info(key.hash, true);

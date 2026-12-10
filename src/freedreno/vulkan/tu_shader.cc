@@ -1,3 +1,5 @@
+#include "compiler/nir/nir_serialize.h"
+#include "util/blob.h"
 /*
  * Copyright © 2019 Google LLC
  * SPDX-License-Identifier: MIT
@@ -16,6 +18,7 @@
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
 #include "vk_util.h"
+#include "vk_shader_module.h"   /* PONS v122 C1 */
 
 #include "ir3/ir3_compiler.h"
 #include "ir3/ir3_nir.h"
@@ -212,6 +215,29 @@ tu_spirv_to_nir(struct tu_device *dev,
    if (result != VK_SUCCESS)
       return NULL;
 
+   {
+      static int fast_mad = -1;
+      if (fast_mad < 0) {
+         const char *fm = getenv("TU_FAST_MAD");
+         fast_mad = (fm && fm[0] >= '1' && fm[0] <= '3') ? (fm[0] - '0') : 0;
+      }
+      bool apply_fm = (stage == MESA_SHADER_FRAGMENT && fast_mad >= 1) ||
+                      (stage == MESA_SHADER_COMPUTE && fast_mad >= 3);
+      if (apply_fm) {
+         nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_alu) {
+                     if (fast_mad >= 2)
+                        nir_instr_as_alu(instr)->fp_math_ctrl = nir_fp_fast_math;
+                     else
+                        nir_instr_as_alu(instr)->fp_math_ctrl &= ~nir_fp_exact;
+                  }
+               }
+            }
+         }
+      }
+   }
    if (stage == MESA_SHADER_FRAGMENT) {
       bool progress = false;
       NIR_PASS(progress, nir, nir_lower_terminate_to_demote);
@@ -2313,7 +2339,7 @@ tu6_emit_xs(struct tu_crb &crb,
                                 .fullregfootprint = xs->info.max_reg + 1,
                                 .branchstack = ir3_shader_branchstack_hw(xs),
                                 .threadsize = thrsz,
-                                .computerrmodeen = xs->cs.round_robin_mode,
+                                .computerrmodeen = xs->cs.round_robin_mode || (xs->shared_size > 0 && getenv("TU_CS_RR") && getenv("TU_CS_RR")[0] == '1'),
                                 .earlypreamble = xs->early_preamble,
                                 .mergedregs = xs->mergedregs, ));
       crb.add(A6XX_SP_CS_INSTR_SIZE(xs->instrlen));
@@ -2453,7 +2479,10 @@ tu6_emit_cs_config(struct tu_cs *cs,
    bool shared_consts_enable =
       ir3_const_state(v)->push_consts_type == IR3_PUSH_CONSTS_SHARED;
 
-   with_crb (cs) {
+   unsigned crb1_nregs = (cs->mode == TU_CS_MODE_GROW) ? 28 : 0;
+   unsigned crb2_nregs = (cs->mode == TU_CS_MODE_GROW) ? 10 : 0;
+
+   with_crb (cs, crb1_nregs) {
       /* A6XX: SP_UPDATE_CNTL must happen before HLSQ_SHARED_CONSTS(), see tu6_emit_program_config */
       crb.add(SP_UPDATE_CNTL(CHIP, .cs_state = true, .cs_uav = true,
                              .cs_shared_const = CHIP == A6XX));
@@ -2464,7 +2493,7 @@ tu6_emit_cs_config(struct tu_cs *cs,
    }
    tu6_emit_xs_constants(cs, MESA_SHADER_COMPUTE, v, binary_iova);
 
-   tu_crb crb = cs->crb(0);
+   tu_crb crb = cs->crb(crb2_nregs);
 
    uint32_t shared_size = MAX2((static_cast<int>(v->shared_size) - 1) / 1024, 1);
    enum a6xx_const_ram_mode mode =
@@ -2529,6 +2558,17 @@ tu6_emit_cs_config(struct tu_cs *cs,
       crb.add(SP_CS_HYSTERESIS(CHIP, 0)); // Sometimes is 0x08000000
    }
 }
+
+template <chip CHIP>
+void
+tu_emit_global_cs_config(struct tu_cs *cs,
+                         const struct ir3_shader_variant *v,
+                         uint64_t binary_iova)
+{
+   struct tu_pvtmem_config pvtmem = {};
+   tu6_emit_cs_config<CHIP>(cs, v, &pvtmem, binary_iova);
+}
+TU_GENX(tu_emit_global_cs_config);
 
 #define TU6_EMIT_VFD_DEST_MAX_DWORDS (MAX_VERTEX_ATTRIBS + 2)
 
@@ -3625,7 +3665,12 @@ tu_lower_nir(struct tu_device *dev,
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
 
-      if (nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {
+      static int s_no_zero_shared = -1;
+      if (s_no_zero_shared < 0) {
+         const char *zv = getenv("TU_CS_NO_ZERO_SHARED");
+         s_no_zero_shared = (zv && zv[0] == '1') ? 1 : 0;
+      }
+      if (!s_no_zero_shared && nir->info.zero_initialize_shared_memory && nir->info.shared_size > 0) {
          const unsigned chunk_size = 16; /* max single store size */
          /* Shared memory is allocated in 1024b chunks in HW, but the zero-init
           * extension only requires us to initialize the memory that the shader
@@ -3677,53 +3722,2375 @@ tu_lower_nir(struct tu_device *dev,
       lower_alpha_to_coverage(nir);
 }
 
-VkResult
-tu_shader_create(struct tu_device *dev,
-                 struct tu_shader **shader_out,
-                 nir_shader *nir,
-                 const struct tu_shader_key *key,
-                 const struct tu_shader_info *info,
-                 const struct ir3_shader_key *ir3_key,
-                 const void *key_data,
-                 size_t key_size,
-                 struct tu_pipeline_layout *layout,
-                 bool executable_info)
+#include <sys/stat.h>
+#include <strings.h>
+
+/* PONS v121 G0: TU_DUMP_MISSING=1 [+ TU_DUMP_NAMES=hash,hash,...].
+ * Dump FS/CS whose DXVK name matches a token regardless of the SSA threshold of
+ * the TU_DUMP_NIR_DIR dumper below.  Parsed once (thread-safe static init). */
+struct pons_g0_names {
+   int on;
+   unsigned n;
+   char tok[64][48];
+};
+
+static const struct pons_g0_names &
+pons_g0_get(void)
 {
-   struct tu_shader *shader = tu_shader_init(dev, key_data, key_size);
+   static const struct pons_g0_names s = [] {
+      struct pons_g0_names r;
+      memset(&r, 0, sizeof(r));
+      const char *m = getenv("TU_DUMP_MISSING");
+      r.on = (m && m[0] == '1') ? 1 : 0;
+      if (!r.on)
+         return r;
+      const char *l = getenv("TU_DUMP_NAMES");
+      if (!l || !l[0])
+         l = "e5f27646,449fa9c4,7757ee30,00890be5,94c65c38,b96dbac3,"
+             "6189c1f8,a81abd6e,f9a2d63e,9ee611cd,6b5fcec3,4a83507e";
+      unsigned j = 0;
+      for (const char *p = l;; p++) {
+         char c = *p;
+         bool sep = (c == ',' || c == ';' || c == ' ' || c == ':' || c == '\0');
+         if (!sep && j < sizeof(r.tok[0]) - 1 && r.n < 64) {
+            r.tok[r.n][j++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+         } else if (sep && j > 0) {
+            r.tok[r.n][j] = '\0';
+            r.n++;
+            j = 0;
+         }
+         if (c == '\0' || r.n >= 64)
+            break;
+      }
+      fprintf(stderr, "[TU_DUMP_MISSING] %u name token(s)%s\n", r.n,
+              getenv("TU_DUMP_NAMES") ? "" : " (default Post-FX list)");
+      return r;
+   }();
+   return s;
+}
 
-   if (!shader)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+static bool
+pons_g0_match(const char *name)
+{
+   const struct pons_g0_names &g = pons_g0_get();
+   if (!g.on || !name || !name[0])
+      return false;
+   const char *dot = strchr(name, '.');
+   const char *hex = (dot && dot - name <= 3) ? dot + 1 : name;
+   for (unsigned i = 0; i < g.n; i++) {
+      const char *t = g.tok[i];
+      size_t tl = strlen(t);
+      if (strchr(t, '.') ? !strncasecmp(name, t, tl) : !strncasecmp(hex, t, tl))
+         return true;
+   }
+   return false;
+}
 
-   shader->per_layer_viewport = info->per_layer_viewport;
+static const char *
+pons_g0_default_dir(void)
+{
+   static const char *d = [] {
+      const char *p = "/data/user/0/io.github.pons/cache/amphora-tmp/nir-dump";
+      mkdir("/data/user/0/io.github.pons/cache/amphora-tmp", 0777);
+      mkdir(p, 0777);
+      return p;
+   }();
+   return d;
+}
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
-       key->fdm_per_layer) {
-      shader->fs.max_fdm_layers = key->max_fdm_layers;
+/* ==== PONS v122 C1: CAS (0547_cs) -> tonemap (0548_fs) fusion, shader side ====
+ * TU_FUSE_CAS=1 safe (fused FS + RGBA16F store), =2 aggressive (no store),
+ * =9 G2 check.  Default off: every hook is behind pons_c1_mode() (cached int).
+ *
+ * Both NIRs are captured right before ir3_finalize_nir (after tu_lower_io and
+ * all Turnip/Pons NIR passes: the same point as the G0/.pnir dumps).  The
+ * fused FS is the tonemap NIR with its single texel read of the CAS output
+ * (PONS v126: at (set, bindless descriptor) found at draw time by the
+ * descriptor's base address, since DXVK's merged and GPL independent-sets
+ * layouts place it differently; v122 assumed set 1, idx 2) replaced by a
+ * clone of the CAS per-pixel slice (value of the first imageStore, pixel
+ * (x,y) of the 4 a thread writes) with x,y := f2u32(gl_FragCoord.xy).  The
+ * slice keeps the CS op sequence, its 16-bit neighbour arithmetic (so the
+ * x-1/y-1 = 0xffff -> -1 border taps are the same OOB txf), the per-instr
+ * float-control flags, and reads the CAS input/UBO through bindless set S
+ * (pons_c1_set_idx(), bound at draw time to the CAS dispatch's set iova).
+ * Compiled through the normal back half of tu_shader_create(). */
+#include <mutex>
+#include <vector>
+
+static const char PONS_C1_FS[] = "fs.721d287b44e7a761135d568a3467b484";
+static const char PONS_C1_CS[] = "cs.596b08bfffe9d98fb5eee1d87e858a49";
+
+static int
+pons_c1_env_int(const char *n, int def)
+{
+   const char *v = getenv(n);
+   return (v && v[0]) ? atoi(v) : def;
+}
+
+int
+pons_c1_mode(void)
+{
+   static int s = -1;
+   if (__builtin_expect(s < 0, 0)) {
+      int m = pons_c1_env_int("TU_FUSE_CAS", 0);
+      if (m != 1 && m != 2 && m != 9)
+         m = 0;
+      if (m)
+         fprintf(stderr, "[TU_FUSE_CAS] mode=%d (%s)\n", m,
+                 m == 1 ? "safe: fused FS + RGBA16F store" :
+                 m == 2 ? "aggressive: fused FS, RGBA16F never written" :
+                          "G2: original frame + orig/fused scratch compare");
+      s = m;
+   }
+   return s;
+}
+
+/* 1 = safe variant (stores u0), 2 = aggressive variant */
+int
+pons_c1_variant_wanted(void)
+{
+   int m = pons_c1_mode();
+   if (m != 9)
+      return m;
+   static int g = -1;
+   if (g < 0)
+      g = pons_c1_env_int("TU_FUSE_CAS_G2_VARIANT", 2) == 1 ? 1 : 2;
+   return g;
+}
+
+bool
+pons_c1_log_on(void)
+{
+   static int s = -1;
+   if (s < 0)
+      s = pons_c1_env_int("TU_FUSE_CAS_LOG", 0) ? 1 : 0;
+   return s == 1;
+}
+
+unsigned
+pons_c1_set_idx(struct tu_device *dev)
+{
+   static int ov = -2;
+   if (ov == -2)
+      ov = pons_c1_env_int("TU_FUSE_CAS_SET", -1);
+   unsigned usable = dev->physical_device->usable_sets;
+   if (ov >= 0 && (unsigned) ov < usable)
+      return (unsigned) ov;
+   return usable - 1;
+}
+
+/* DXVK puts its shader name ("fs.<32hex>") into the SPIR-V OpSource file
+ * string; nir->info.name comes from there.  Cache objects do not keep the
+ * name, so pipeline creation looks at the SPIR-V itself. */
+bool
+pons_fuse_spirv_has(const VkPipelineShaderStageCreateInfo *si, const char *name)
+{
+   if (!si)
+      return false;
+   const void *code = NULL;
+   size_t sz = 0;
+   VK_FROM_HANDLE(vk_shader_module, mod, si->module);
+   if (mod) {
+      code = mod->data;
+      sz = mod->size;
+   } else {
+      const VkShaderModuleCreateInfo *mi =
+         vk_find_struct_const(si->pNext, SHADER_MODULE_CREATE_INFO);
+      if (mi) {
+         code = mi->pCode;
+         sz = mi->codeSize;
+      }
+   }
+   return code && sz && memmem(code, sz, name, strlen(name) + 1) != NULL;
+}
+
+bool
+pons_c1_spirv_has(const VkPipelineShaderStageCreateInfo *si, bool cs)
+{
+   return pons_fuse_spirv_has(si, cs ? PONS_C1_CS : PONS_C1_FS);
+}
+
+/* link-time-optimised pipelines get the FS from a library's retained NIR */
+bool
+pons_c1_nir_is_tonemap(const nir_shader *nir)
+{
+   return nir && nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.name &&
+          !strcmp(nir->info.name, PONS_C1_FS);
+}
+
+/* PONS v127: program states of pipelines whose FS was swapped for a fused
+ * variant, keyed by (fused FS, the other bound stages); shared by C1 and C2.
+ * Callers hold the lock that protects the cache. */
+struct pons_fuse_prog_entry {
+   struct tu_shader *stages[MESA_SHADER_STAGES]; /* refs held, except FS */
+   struct tu_program_state prog;
+};
+
+struct pons_fuse_prog_cache {
+   bool cs_init;
+   struct tu_cs cs;
+   unsigned n;
+   struct pons_fuse_prog_entry e[8];
+};
+
+static const struct tu_program_state *
+pons_fuse_prog_lookup(struct tu_device *dev, struct pons_fuse_prog_cache *c,
+                      struct tu_shader *fused, struct tu_shader *const *bound,
+                      const char **why)
+{
+   for (unsigned i = 0; i < c->n; i++) {
+      struct pons_fuse_prog_entry *e = &c->e[i];
+      bool same = e->stages[MESA_SHADER_FRAGMENT] == fused;
+      for (unsigned s = 0; same && s < MESA_SHADER_STAGES; s++) {
+         if (s != MESA_SHADER_FRAGMENT && e->stages[s] != bound[s])
+            same = false;
+      }
+      if (same)
+         return &e->prog;
+   }
+   if (c->n >= ARRAY_SIZE(c->e)) {
+      *why = "fused program cache full";
+      return NULL;
+   }
+   if (!c->cs_init) {
+      tu_cs_init(&c->cs, dev, TU_CS_MODE_SUB_STREAM, 4096, "pons_c1_prog");
+      c->cs_init = true;
+   }
+   struct pons_fuse_prog_entry *e = &c->e[c->n];
+   memset(e, 0, sizeof(*e));
+   struct tu_shader *sh[MESA_SHADER_STAGES];
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; s++)
+      sh[s] = bound[s];
+   sh[MESA_SHADER_FRAGMENT] = fused;
+   TU_CALLX(dev, pons_c1_emit_program_state)(&c->cs, &e->prog, sh);
+   if (c->cs.status != VK_SUCCESS) {
+      *why = "program state emission failed";
+      return NULL;
+   }
+   for (unsigned s = 0; s < MESA_SHADER_STAGES; s++) {
+      if (s != MESA_SHADER_FRAGMENT && sh[s]) {
+         vk_pipeline_cache_object_ref(&sh[s]->base);
+         e->stages[s] = sh[s];
+      }
+   }
+   e->stages[MESA_SHADER_FRAGMENT] = fused;
+   c->n++;
+   return &e->prog;
+}
+
+static void
+pons_fuse_prog_cache_finish(struct tu_device *dev, struct pons_fuse_prog_cache *c)
+{
+   for (unsigned i = 0; i < c->n; i++) {
+      for (unsigned s = 0; s < MESA_SHADER_STAGES; s++) {
+         if (s != MESA_SHADER_FRAGMENT && c->e[i].stages[s])
+            vk_pipeline_cache_object_unref(&dev->vk, &c->e[i].stages[s]->base);
+      }
+   }
+   if (c->cs_init)
+      tu_cs_finish(&c->cs);
+}
+
+/* PONS v126: one fused FS per (set, bindless descriptor) of the CAS output
+ * and per variant (1 safe, 2 aggressive); a failure is remembered per key. */
+struct pons_c1_fused_entry {
+   uint8_t set;
+   uint8_t variant;
+   uint16_t desc;
+   struct tu_shader *sh;                  /* ref held; NULL = failed, see why */
+   char why[120];
+};
+
+struct pons_c1_fs_ext {
+   struct tu_device *dev;
+   nir_shader *nir;                       /* post-lowering tonemap NIR */
+   struct tu_shader_key key;
+   struct ir3_shader_key ir3_key;
+   struct ir3_shader_nir_options nir_options;
+   struct ir3_const_allocations const_allocs;
+   /* tu_shader fields filled before the back half of tu_shader_create() */
+   struct tu_const_state const_state;
+   int dynamic_descriptor_sizes[MAX_SETS];
+   uint8_t active_desc_sets;
+   bool per_layer_viewport;
+   char fs_snap[sizeof(((struct tu_shader *) 0)->fs)];
+   /* layout the FS was compiled with: set count, mask of NULL set layouts */
+   uint8_t lay_nsets, lay_holes;
+   unsigned nfused;
+   struct pons_c1_fused_entry fused[8];
+   struct pons_fuse_prog_cache progs;   /* PONS v127: shared with C2 */
+};
+
+static struct {
+   std::mutex mtx;
+   nir_shader *cas;                       /* post-lowering CAS NIR */
+   std::vector<struct pons_c1_fs_ext *> exts;
+} s_c1;
+
+bool
+pons_c1_need_compile_fs(const struct tu_shader *fs)
+{
+   return fs && !__atomic_load_n(&fs->pons_c1, __ATOMIC_ACQUIRE);
+}
+
+bool
+pons_c1_need_compile_cs(void)
+{
+   std::lock_guard<std::mutex> g(s_c1.mtx);
+   return s_c1.cas == NULL;
+}
+
+struct pons_c1_walk {
+   std::vector<nir_instr *> work;
+   nir_def *sx, *sy;
+};
+
+static bool
+pons_c1_push_src(nir_src *src, void *data)
+{
+   struct pons_c1_walk *w = (struct pons_c1_walk *) data;
+   if (src->ssa != w->sx && src->ssa != w->sy)
+      w->work.push_back(nir_def_instr(src->ssa));
+   return true;
+}
+
+/* Backward slice of root, stopping at the pixel coordinate defs. */
+static bool
+pons_c1_slice(nir_instr *root, nir_def *sx, nir_def *sy, struct set *slice,
+              char *why, size_t wl)
+{
+   struct pons_c1_walk w;
+   w.sx = sx;
+   w.sy = sy;
+   w.work.push_back(root);
+   while (!w.work.empty()) {
+      nir_instr *in = w.work.back();
+      w.work.pop_back();
+      if (_mesa_set_search(slice, in))
+         continue;
+      switch (in->type) {
+      case nir_instr_type_alu:
+      case nir_instr_type_load_const:
+      case nir_instr_type_undef:
+         break;
+      case nir_instr_type_tex:
+         if (nir_instr_as_tex(in)->op != nir_texop_txf) {
+            snprintf(why, wl, "CAS slice has tex op %d", (int) nir_instr_as_tex(in)->op);
+            return false;
+         }
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_op op = nir_instr_as_intrinsic(in)->intrinsic;
+         if (op != nir_intrinsic_bindless_resource_ir3 &&
+             op != nir_intrinsic_load_ubo &&
+             op != nir_intrinsic_bindless_image_store) {
+            snprintf(why, wl, "CAS slice depends on %s", nir_intrinsic_infos[op].name);
+            return false;
+         }
+         break;
+      }
+      default:
+         snprintf(why, wl, "CAS slice has instr type %d", (int) in->type);
+         return false;
+      }
+      _mesa_set_add(slice, in);
+      nir_foreach_src(in, pons_c1_push_src, &w);
+   }
+   return true;
+}
+
+/* PONS v126: tex ops that only read the descriptor, never texels */
+static bool
+pons_c1_tex_reads_texels(const nir_tex_instr *t)
+{
+   switch (t->op) {
+   case nir_texop_txs:
+   case nir_texop_lod:
+   case nir_texop_query_levels:
+   case nir_texop_texture_samples:
+   case nir_texop_lod_bias:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static bool
+pons_c1_splice(nir_shader *fs, const nir_shader *cas, int variant,
+               unsigned set_idx, unsigned tex_set, unsigned tex_desc,
+               bool fc_or, char *why, size_t wl)
+{
+   nir_function_impl *ci = nir_shader_get_entrypoint((nir_shader *) cas);
+   nir_function_impl *fi = nir_shader_get_entrypoint(fs);
+   if (!ci || !fi) {
+      snprintf(why, wl, "no entrypoint");
+      return false;
+   }
+   nir_block *cb = nir_start_block(ci);
+   if (cb != nir_impl_last_block(ci)) {
+      snprintf(why, wl, "CAS NIR has control flow");
+      return false;
    }
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
-       key->read_only_input_attachments)
-      shader->fs.read_only_input_attachments = true;
+   nir_intrinsic_instr *st = NULL;
+   nir_foreach_instr(in, cb) {
+      if (in->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(in)->intrinsic == nir_intrinsic_bindless_image_store) {
+         st = nir_instr_as_intrinsic(in);
+         break;
+      }
+   }
+   if (!st || st->src[1].ssa->num_components < 2 ||
+       st->src[3].ssa->num_components != 4 || st->src[3].ssa->bit_size != 32) {
+      snprintf(why, wl, "CAS imageStore not found / unexpected shape");
+      return false;
+   }
+   nir_scalar cx = nir_scalar_chase_movs(nir_get_scalar(st->src[1].ssa, 0));
+   nir_scalar cy = nir_scalar_chase_movs(nir_get_scalar(st->src[1].ssa, 1));
+   if (cx.def->num_components != 1 || cy.def->num_components != 1 ||
+       cx.def->bit_size != 32 || cy.def->bit_size != 32 || cx.def == cy.def) {
+      snprintf(why, wl, "CAS store coordinate is not two scalar u32 defs");
+      return false;
+   }
 
+   /* PONS v126: the tonemap's only texel read from (tex_set, tex_desc), the
+    * descriptor that holds the CAS RGBA16F output in this layout (found at
+    * draw time by its base address).  Every texel read must use a bindless
+    * handle, with a constant index inside tex_set, so that no other read can
+    * reach that descriptor; the FS must not use bindless set S itself. */
+   nir_tex_instr *txl = NULL;
+   unsigned ntxl = 0;
+   nir_foreach_block(blk, fi) {
+      nir_foreach_instr(in, blk) {
+         if (in->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *r = nir_instr_as_intrinsic(in);
+            if (r->intrinsic == nir_intrinsic_bindless_resource_ir3 &&
+                nir_intrinsic_desc_set(r) == set_idx) {
+               snprintf(why, wl, "tonemap already uses bindless set S=%u", set_idx);
+               return false;
+            }
+            continue;
+         }
+         if (in->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *t = nir_instr_as_tex(in);
+         if (!pons_c1_tex_reads_texels(t))
+            continue;
+         int hi = nir_tex_instr_src_index(t, nir_tex_src_texture_handle);
+         nir_instr *hin = hi >= 0 ? nir_def_instr(t->src[hi].src.ssa) : NULL;
+         nir_intrinsic_instr *r = (hin && hin->type == nir_instr_type_intrinsic) ?
+                                  nir_instr_as_intrinsic(hin) : NULL;
+         if (!r || r->intrinsic != nir_intrinsic_bindless_resource_ir3) {
+            snprintf(why, wl, "tonemap: texel read (op %d) without a bindless handle",
+                     (int) t->op);
+            return false;
+         }
+         if (nir_intrinsic_desc_set(r) != tex_set)
+            continue;
+         if (!nir_src_is_const(r->src[0])) {
+            snprintf(why, wl, "tonemap: dynamic descriptor index into set %u", tex_set);
+            return false;
+         }
+         if (nir_src_as_uint(r->src[0]) != tex_desc)
+            continue;
+         txl = t;
+         ntxl++;
+      }
+   }
+   if (ntxl != 1) {
+      snprintf(why, wl, "tonemap: %u texel reads of (set %u, desc %u), expected 1",
+               ntxl, tex_set, tex_desc);
+      return false;
+   }
+   if ((txl->op != nir_texop_txl && txl->op != nir_texop_tex) || txl->is_shadow ||
+       nir_alu_type_get_base_type(txl->dest_type) != nir_type_float ||
+       nir_tex_instr_src_index(txl, nir_tex_src_offset) >= 0 ||
+       txl->def.num_components > 4 ||
+       (txl->def.bit_size != 32 && txl->def.bit_size != 16)) {
+      snprintf(why, wl, "tonemap: read of (set %u, desc %u) is op %d shadow=%d "
+               "offset=%d %ux%u bit, not a plain float txl/tex", tex_set, tex_desc,
+               (int) txl->op, txl->is_shadow ? 1 : 0,
+               nir_tex_instr_src_index(txl, nir_tex_src_offset) >= 0 ? 1 : 0,
+               (unsigned) txl->def.num_components, (unsigned) txl->def.bit_size);
+      return false;
+   }
+
+   struct set *slice = _mesa_pointer_set_create(NULL);
+   nir_instr *root = variant == 1 ? &st->instr : nir_def_instr(st->src[3].ssa);
+   if (!pons_c1_slice(root, cx.def, cy.def, slice, why, wl)) {
+      _mesa_set_destroy(slice, NULL);
+      return false;
+   }
+
+   nir_builder b = nir_builder_at(nir_before_instr(&txl->instr));
+   nir_def *fc = nir_load_frag_coord(&b);
+   nir_def *px = nir_f2u32(&b, nir_channel(&b, fc, 0));
+   nir_def *py = nir_f2u32(&b, nir_channel(&b, fc, 1));
+
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   _mesa_hash_table_insert(remap, cx.def, px);
+   _mesa_hash_table_insert(remap, cy.def, py);
+
+   /* f2f16 in the CS follows its RTE_FP16 execution mode; keep that rounding
+    * per instruction instead of changing the whole FS's float controls. */
+   const uint32_t rte16 = FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16;
+   bool to_rtne = !fc_or &&
+                  (cas->info.float_controls_execution_mode & rte16) &&
+                  !(fs->info.float_controls_execution_mode & rte16);
+   unsigned ncl = 0;
+   nir_foreach_instr(in, cb) {
+      if (!_mesa_set_search(slice, in))
+         continue;
+      nir_instr *ni = nir_instr_clone_deep(fs, in, remap);
+      if (ni->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(ni);
+         if (ii->intrinsic == nir_intrinsic_bindless_resource_ir3)
+            nir_intrinsic_set_desc_set(ii, set_idx);
+      } else if (ni->type == nir_instr_type_alu && to_rtne) {
+         nir_alu_instr *a = nir_instr_as_alu(ni);
+         if (a->op == nir_op_f2f16)
+            a->op = nir_op_f2f16_rtne;
+      }
+      nir_builder_instr_insert(&b, ni);
+      ncl++;
+   }
+
+   struct hash_entry *he = _mesa_hash_table_search(remap, st->src[3].ssa);
+   if (!he) {
+      snprintf(why, wl, "CAS value not cloned");
+      _mesa_hash_table_destroy(remap, NULL);
+      _mesa_set_destroy(slice, NULL);
+      return false;
+   }
+   nir_def *val = (nir_def *) he->data;
+   /* RGBA16F texel = (r,g,b,0) exactly as stored by the CS */
+   nir_def *rep = nir_channels(&b, val, nir_component_mask(txl->def.num_components));
+   if (txl->def.bit_size == 16)
+      rep = nir_f2f16(&b, rep);
+   const bool was_txl = txl->op == nir_texop_txl;
+   nir_def_rewrite_uses(&txl->def, rep);
+   nir_instr_remove(&txl->instr);
+
+   if (variant == 1)
+      fs->info.writes_memory = true;
+   if (fc_or) {
+      fs->info.float_controls_execution_mode |=
+         cas->info.float_controls_execution_mode &
+         (FLOAT_CONTROLS_DENORM_PRESERVE_FP16 | FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16 |
+          FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16 | FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16);
+   }
+   nir_progress(true, fi, nir_metadata_none);
+   NIR_PASS(_, fs, nir_opt_dce);
+
+   _mesa_hash_table_destroy(remap, NULL);
+   _mesa_set_destroy(slice, NULL);
+   snprintf(why, wl, "ok: %s(set %u, desc %u) <- %u CAS instrs, set=%u, "
+            "f2f16->rtne=%d, fc_or=%d", was_txl ? "txl" : "tex", tex_set, tex_desc,
+            ncl, set_idx, to_rtne ? 1 : 0, fc_or ? 1 : 0);
+   return true;
+}
+
+/* PONS v127 C2: optional hook run right after ir3_shader_from_nir (C2 splices
+ * at "stage B" there); returning false fails the compile. */
+typedef bool (*pons_tail_hook_fn)(struct ir3_shader *ir3, void *data);
+
+static VkResult
+pons_tu_shader_create_tail(struct tu_device *dev,
+                           struct tu_shader *shader,
+                           nir_shader *nir,
+                           const struct tu_shader_key *key,
+                           const struct ir3_shader_key *ir3_key,
+                           struct ir3_shader_nir_options &nir_options,
+                           struct ir3_const_allocations &const_allocs,
+                           bool executable_info,
+                           pons_tail_hook_fn pons_hook = NULL,
+                           void *pons_hook_data = NULL);
+
+/* s_c1.mtx held.  PONS v126: returns the fused FS for (tex_set, tex_desc,
+ * variant), building it on first use; on failure NULL and *why_out (a
+ * failure is remembered per key, so other keys are still tried). */
+static struct tu_shader *
+pons_c1_build_locked(struct pons_c1_fs_ext *ext, int variant, unsigned tex_set,
+                     unsigned tex_desc, const char **why_out)
+{
+   *why_out = NULL;
+   if (variant < 1 || variant > 2 || tex_set >= MAX_SETS || tex_desc > 0xffff) {
+      *why_out = "bad fused variant key";
+      return NULL;
+   }
+   for (unsigned i = 0; i < ext->nfused; i++) {
+      struct pons_c1_fused_entry *f = &ext->fused[i];
+      if (f->set == tex_set && f->desc == tex_desc && f->variant == variant) {
+         if (!f->sh)
+            *why_out = f->why;
+         return f->sh;
+      }
+   }
+   if (!s_c1.cas) {
+      *why_out = "CAS CS not compiled in this process yet";
+      return NULL;
+   }
+   if (ext->nfused >= ARRAY_SIZE(ext->fused)) {
+      *why_out = "fused variant cache full";
+      return NULL;
+   }
+   struct pons_c1_fused_entry *e = &ext->fused[ext->nfused++];
+   memset(e, 0, sizeof(*e));
+   e->set = (uint8_t) tex_set;
+   e->desc = (uint16_t) tex_desc;
+   e->variant = (uint8_t) variant;
+   *why_out = e->why;           /* until built */
+   struct tu_device *dev = ext->dev;
+   unsigned set_idx = pons_c1_set_idx(dev);
+   bool fc_or = pons_c1_env_int("TU_FUSE_CAS_FC", 0) == 1;
+   nir_shader *n = nir_shader_clone(NULL, ext->nir);
+   char why[120] = "";
+   if (!pons_c1_splice(n, s_c1.cas, variant, set_idx, tex_set, tex_desc, fc_or,
+                       why, sizeof(why))) {
+      ralloc_free(n);
+      snprintf(e->why, sizeof(e->why), "splice: %s", why);
+      fprintf(stderr, "[TU_FUSE_CAS] fused FS variant %d (set %u, desc %u) NOT built: %s\n",
+              variant, tex_set, tex_desc, e->why);
+      return NULL;
+   }
+   static const char obj_key[] = "pons-v122-c1-fused-fs";
+   struct tu_shader *sh = tu_shader_init(dev, obj_key, sizeof(obj_key));
+   if (!sh) {
+      ralloc_free(n);
+      snprintf(e->why, sizeof(e->why), "out of memory");
+      return NULL;
+   }
+   sh->const_state = ext->const_state;
+   memcpy(sh->dynamic_descriptor_sizes, ext->dynamic_descriptor_sizes,
+          sizeof(sh->dynamic_descriptor_sizes));
+   sh->active_desc_sets = ext->active_desc_sets | (uint8_t) (1u << set_idx);
+   sh->per_layer_viewport = ext->per_layer_viewport;
+   memcpy(&sh->fs, ext->fs_snap, sizeof(sh->fs));
+   struct ir3_shader_nir_options no = ext->nir_options;
+   struct ir3_const_allocations ca = ext->const_allocs;
+   int64_t t0 = os_time_get_nano();
+   /* n is consumed (ir3_shader_destroy frees it) */
+   VkResult r = pons_tu_shader_create_tail(dev, sh, n, &ext->key, &ext->ir3_key,
+                                           no, ca, false);
+   if (r != VK_SUCCESS) {
+      snprintf(e->why, sizeof(e->why), "ir3 compile/upload failed (%d)", (int) r);
+      fprintf(stderr, "[TU_FUSE_CAS] fused FS variant %d (set %u, desc %u) NOT built: %s\n",
+              variant, tex_set, tex_desc, e->why);
+      return NULL;
+   }
+   const struct ir3_info *in = &sh->variant->info;
+   fprintf(stderr, "[TU_FUSE_CAS] fused FS variant %d (layout %s nsets=%u) built in "
+           "%.1f ms (%s): instrs=%u nops=%u constlen=%u max_reg=%d max_hreg=%d "
+           "waves=%d safe_const=%d\n",
+           variant, ext->lay_holes ? "independent" : "merged", (unsigned) ext->lay_nsets,
+           (os_time_get_nano() - t0) / 1e6, why, in->instrs_count,
+           in->nops_count, in->constlen, (int) in->max_reg, (int) in->max_half_reg,
+           (int) in->max_waves, sh->safe_const_variant ? 1 : 0);
+   e->sh = sh;
+   *why_out = NULL;
+   return sh;
+}
+
+static void
+pons_c1_capture(struct tu_device *dev, struct tu_shader *shader, nir_shader *nir,
+                const struct tu_shader_key *key, const struct ir3_shader_key *ir3_key,
+                const struct ir3_shader_nir_options *nir_options,
+                const struct ir3_const_allocations *const_allocs,
+                const struct tu_pipeline_layout *layout)
+{
+   const char *nm = nir->info.name;
+   if (!nm)
+      return;
+   if (nir->info.stage == MESA_SHADER_COMPUTE && !strcmp(nm, PONS_C1_CS)) {
+      shader->pons_c1_kind = 1;
+      std::lock_guard<std::mutex> g(s_c1.mtx);
+      if (s_c1.cas)
+         return;
+      s_c1.cas = nir_shader_clone(NULL, nir);
+      /* PONS v126: fused variants are built at the first armed tonemap draw,
+       * once the CAS output's (set, desc) in that FS is known */
+      fprintf(stderr, "[TU_FUSE_CAS] captured CAS CS NIR (float_controls=0x%x), "
+              "%u tonemap FS captured\n",
+              (unsigned) nir->info.float_controls_execution_mode,
+              (unsigned) s_c1.exts.size());
+      return;
+   }
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || strcmp(nm, PONS_C1_FS))
+      return;
+   if (__atomic_load_n(&shader->pons_c1, __ATOMIC_ACQUIRE))
+      return;
+   struct pons_c1_fs_ext *ext =
+      (struct pons_c1_fs_ext *) calloc(1, sizeof(struct pons_c1_fs_ext));
+   if (!ext)
+      return;
+   ext->dev = dev;
+   ext->nir = nir_shader_clone(NULL, nir);
+   ext->key = *key;
+   ext->ir3_key = *ir3_key;
+   ext->nir_options = *nir_options;
+   ext->const_allocs = *const_allocs;
+   ext->const_state = shader->const_state;
+   memcpy(ext->dynamic_descriptor_sizes, shader->dynamic_descriptor_sizes,
+          sizeof(ext->dynamic_descriptor_sizes));
+   ext->active_desc_sets = shader->active_desc_sets;
+   ext->per_layer_viewport = shader->per_layer_viewport;
+   memcpy(ext->fs_snap, &shader->fs, sizeof(ext->fs_snap));
+   /* PONS v126: DXVK compiles this FS with its merged layout and, for GPL
+    * fast-linking, with an independent-sets one (NULL set layouts in it) */
+   ext->lay_nsets = (uint8_t) layout->num_sets;
    for (unsigned i = 0; i < layout->num_sets; i++) {
-      if (layout->set[i].layout) {
-         shader->dynamic_descriptor_sizes[i] =
-            layout->set[i].layout->dynamic_offset_size;
-      } else {
-         shader->dynamic_descriptor_sizes[i] = -1;
+      if (!layout->set[i].layout)
+         ext->lay_holes |= (uint8_t) (1u << i);
+   }
+   {
+      std::lock_guard<std::mutex> g(s_c1.mtx);
+      s_c1.exts.push_back(ext);
+   }
+   __atomic_store_n(&shader->pons_c1, (void *) ext, __ATOMIC_RELEASE);
+   const unsigned S = pons_c1_set_idx(dev);
+   fprintf(stderr, "[TU_FUSE_CAS] captured tonemap FS NIR (float_controls=0x%x, "
+           "layout %s nsets=%u holes=0x%x%s): fused variant built at the first "
+           "armed draw\n",
+           (unsigned) nir->info.float_controls_execution_mode,
+           ext->lay_holes ? "independent" : "merged", (unsigned) ext->lay_nsets,
+           (unsigned) ext->lay_holes,
+           layout->num_sets > S ? ", WARNING: layout includes set S" : "");
+}
+
+void
+pons_c1_ext_free(struct tu_device *dev, void *p)
+{
+   struct pons_c1_fs_ext *ext = (struct pons_c1_fs_ext *) p;
+   if (!ext)
+      return;
+   {
+      std::lock_guard<std::mutex> g(s_c1.mtx);
+      for (size_t i = 0; i < s_c1.exts.size(); i++) {
+         if (s_c1.exts[i] == ext) {
+            s_c1.exts.erase(s_c1.exts.begin() + i);
+            break;
+         }
+      }
+   }
+   pons_fuse_prog_cache_finish(dev, &ext->progs);
+   for (unsigned i = 0; i < ext->nfused; i++) {
+      if (ext->fused[i].sh)
+         vk_pipeline_cache_object_unref(&dev->vk, &ext->fused[i].sh->base);
+   }
+   ralloc_free(ext->nir);
+   free(ext);
+}
+
+void *
+pons_c1_detach(struct tu_shader *s)
+{
+   if (!s)
+      return NULL;
+   return __atomic_exchange_n(&s->pons_c1, (void *) NULL, __ATOMIC_ACQ_REL);
+}
+
+void
+pons_c1_attach(struct tu_device *dev, struct tu_shader *s, void *ext)
+{
+   if (!ext)
+      return;
+   void *expected = NULL;
+   if (!s || !__atomic_compare_exchange_n(&s->pons_c1, &expected, ext, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      pons_c1_ext_free(dev, ext);
+}
+
+const char *
+pons_c1_fs_layout(const struct tu_shader *fs, unsigned *nsets)
+{
+   const struct pons_c1_fs_ext *ext = fs ?
+      (const struct pons_c1_fs_ext *) __atomic_load_n(&fs->pons_c1, __ATOMIC_ACQUIRE) :
+      NULL;
+   *nsets = ext ? ext->lay_nsets : 0;
+   if (!ext)
+      return "?";
+   return ext->lay_holes ? "independent" : "merged";
+}
+
+const struct tu_program_state *
+pons_c1_fused_program(struct tu_device *dev, struct tu_shader *fs, int variant,
+                      unsigned tex_set, unsigned tex_desc,
+                      struct tu_shader *const *bound, struct tu_shader **fused_out,
+                      const char **why)
+{
+   struct pons_c1_fs_ext *ext =
+      (struct pons_c1_fs_ext *) __atomic_load_n(&fs->pons_c1, __ATOMIC_ACQUIRE);
+   *fused_out = NULL;
+   if (!ext || variant < 1 || variant > 2) {
+      *why = "tonemap FS has no C1 data";
+      return NULL;
+   }
+   std::lock_guard<std::mutex> g(s_c1.mtx);
+   const char *bwhy = NULL;
+   struct tu_shader *fused =
+      pons_c1_build_locked(ext, variant, tex_set, tex_desc, &bwhy);
+   if (!fused) {
+      *why = (bwhy && bwhy[0]) ? bwhy : "fused FS variant not built";
+      return NULL;
+   }
+   /* PONS v126: one fused FS per (set, desc, variant); PONS v127: the
+    * program-state cache is the one shared with C2 */
+   const struct tu_program_state *p =
+      pons_fuse_prog_lookup(dev, &ext->progs, fused, bound, why);
+   if (p)
+      *fused_out = fused;
+   return p;
+}
+/* ==== end PONS v122 C1 (shader side) ==================================== */
+
+/* ==== PONS v127 C2 core (pure NIR; shared verbatim with c2_offline) ====== */
+/* Unsigned 11-bit (mant_bits 6: R, G) or 10-bit (mant_bits 5: B) float of the
+ * fp32 bits u, as the RB writes a B10G11R11_UFLOAT render target: exponent 5
+ * bits, bias 15, no sign.  GL_EXT_packed_float / Vulkan / Mesa f32_to_uf11
+ * rules, integer ops only (no float op the compiler could fuse or narrow):
+ *   NaN -> NaN (mantissa 1), -Inf and every negative value -> +0,
+ *   +Inf -> +Inf, finite values above the maximum -> the maximum (65024 /
+ *   64512), otherwise round to nearest even with denormals kept.
+ * rb bit0: round toward zero instead; bit1: results with exponent field 0
+ * (denormals) flush to +0; bit2: finite overflow -> +Inf instead of the max.
+ * Returns the 32-bit pattern (e << M | m). */
+static nir_def *
+pons_c2_pack_uf(nir_builder *b, nir_def *u, unsigned mant_bits, unsigned rb)
+{
+   const unsigned M = mant_bits;
+   const unsigned s = 23 - M;                     /* fp32 mantissa bits dropped */
+   const uint32_t maxp = (30u << M) | ((1u << M) - 1u);
+   nir_def *e32 = nir_iand_imm(b, nir_ushr_imm(b, u, 23), 0xff);
+   nir_def *m23 = nir_iand_imm(b, u, 0x7fffff);
+   nir_def *neg = nir_ine(b, nir_iand_imm(b, u, 0x80000000u), nir_imm_int(b, 0));
+   nir_def *exp_ff = nir_ieq(b, e32, nir_imm_int(b, 0xff));
+   nir_def *is_nan = nir_iand(b, exp_ff, nir_ine(b, m23, nir_imm_int(b, 0)));
+
+   /* normal results (input >= 2^-14, fp32 exponent >= 113): round the
+    * 31-bit magnitude at bit s; the carry walks into the exponent. */
+   nir_def *a = nir_iand_imm(b, u, 0x7fffffff);
+   nir_def *ar;
+   if (rb & 1) {
+      ar = nir_ushr_imm(b, a, s);
+   } else {
+      nir_def *odd = nir_iand_imm(b, nir_ushr_imm(b, a, s), 1);
+      ar = nir_ushr_imm(b, nir_iadd(b, nir_iadd_imm(b, a, (1u << (s - 1)) - 1u), odd), s);
+   }
+   nir_def *pn = nir_iadd_imm(b, ar, (uint64_t) (uint32_t) -(int32_t) (112u << M));
+   nir_def *ovf = nir_ult(b, nir_imm_int(b, maxp), pn);
+   pn = nir_bcsel(b, ovf, nir_imm_int(b, (rb & 4) ? (31u << M) : maxp), pn);
+
+   /* denormal results (input < 2^-14): m = round(x * 2^(14+M)) =
+    * round(sig >> (136 - M - e32)); a shift of 25 or more always gives 0
+    * (sig < 2^24), so the shift is clamped to 25.  m == 2^M is the smallest
+    * normal (1 << M), which is the right pattern as is. */
+   nir_def *sig = nir_ior_imm(b, m23, 0x800000);
+   nir_def *sh = nir_umin(b, nir_isub(b, nir_imm_int(b, 136 - M), e32), nir_imm_int(b, 25));
+   nir_def *md = nir_ushr(b, sig, sh);
+   if (!(rb & 1)) {
+      nir_def *one = nir_imm_int(b, 1);
+      nir_def *rem = nir_iand(b, sig, nir_iadd_imm(b, nir_ishl(b, one, sh), (uint64_t) (uint32_t) -1));
+      nir_def *half = nir_ishl(b, one, nir_iadd_imm(b, sh, (uint64_t) (uint32_t) -1));
+      nir_def *up = nir_ior(b, nir_ult(b, half, rem),
+                            nir_iand(b, nir_ieq(b, rem, half),
+                                     nir_ine(b, nir_iand_imm(b, md, 1), nir_imm_int(b, 0))));
+      md = nir_iadd(b, md, nir_b2i32(b, up));
+   }
+   nir_def *p = nir_bcsel(b, nir_ult(b, e32, nir_imm_int(b, 113)), md, pn);
+   if (rb & 2)
+      p = nir_bcsel(b, nir_ult(b, p, nir_imm_int(b, 1u << M)), nir_imm_int(b, 0), p);
+   p = nir_bcsel(b, neg, nir_imm_int(b, 0), p);
+   nir_def *special = nir_bcsel(b, is_nan, nir_imm_int(b, (31u << M) | 1u),
+                                nir_bcsel(b, neg, nir_imm_int(b, 0),
+                                          nir_imm_int(b, 31u << M)));
+   return nir_bcsel(b, exp_ff, special, p);
+}
+
+/* Same quantisation for a value that is an f16 (bits h, 16-bit def): f16
+ * and uf11/uf10 share the exponent encoding (5 bits, bias 15, same denormal
+ * scale), so rounding the 10-bit mantissa to M bits on the 15-bit magnitude
+ * is exact across the denormal/normal boundary and into the exponent.
+ * Returns the f16 bits of the quantised value (what a sampler returns for
+ * that texel); identical to pons_c2_pack_uf(f2f32(h)) << (10 - M). */
+static nir_def *
+pons_c2_quant_f16(nir_builder *b, nir_def *h, unsigned mant_bits, unsigned rb)
+{
+   const unsigned M = mant_bits;
+   const unsigned s = 10 - M;
+   const uint32_t keep = (0xffffu << s) & 0xffffu;
+   const uint32_t maxq = (((30u << M) | ((1u << M) - 1u)) << s);
+   const uint32_t nanq = (((31u << M) | 1u) << s);
+   nir_def *z = nir_imm_intN_t(b, 0, 16);
+   nir_def *mag = nir_iand_imm(b, h, 0x7fff);
+   nir_def *q;
+   if (rb & 1) {
+      q = nir_iand_imm(b, mag, keep);
+   } else {
+      nir_def *odd = nir_iand_imm(b, nir_ushr_imm(b, mag, s), 1);
+      q = nir_iand_imm(b, nir_iadd(b, nir_iadd_imm(b, mag, (1u << (s - 1)) - 1u), odd), keep);
+   }
+   q = nir_bcsel(b, nir_ult(b, nir_imm_intN_t(b, maxq, 16), q),
+                 nir_imm_intN_t(b, (rb & 4) ? 0x7c00u : maxq, 16), q);
+   if (rb & 2)
+      q = nir_bcsel(b, nir_ult(b, q, nir_imm_intN_t(b, 0x0400, 16)), z, q);
+   nir_def *neg = nir_ine(b, nir_iand_imm(b, h, 0x8000), z);
+   q = nir_bcsel(b, neg, z, q);
+   nir_def *ef = nir_ieq(b, nir_iand_imm(b, h, 0x7c00), nir_imm_intN_t(b, 0x7c00, 16));
+   nir_def *sp = nir_bcsel(b, nir_ine(b, nir_iand_imm(b, h, 0x03ff), z),
+                           nir_imm_intN_t(b, nanq, 16),
+                           nir_bcsel(b, neg, z, nir_imm_intN_t(b, 0x7c00, 16)));
+   return nir_bcsel(b, ef, sp, q);
+}
+
+/* f16 bits of channel c of v quantised to uf11 (c < 2) / uf10 (c == 2):
+ * the 16-bit path when the channel is an f2f32 of a 16-bit value (the
+ * Pons-narrowed producer), the general fp32 path otherwise. */
+static nir_def *
+pons_c2_quant16(nir_builder *b, nir_def *v, unsigned c, unsigned rb, bool *fast)
+{
+   const unsigned M = c < 2 ? 6 : 5;
+   nir_scalar sc = nir_scalar_chase_movs(nir_get_scalar(v, c));
+   if (nir_scalar_is_alu(sc) && nir_scalar_alu_op(sc) == nir_op_f2f32) {
+      nir_scalar hs = nir_scalar_chase_alu_src(sc, 0);
+      if (hs.def->bit_size == 16) {
+         *fast = true;
+         return pons_c2_quant_f16(b, nir_channel(b, hs.def, hs.comp), M, rb);
+      }
+   }
+   *fast = false;
+   nir_def *p = pons_c2_pack_uf(b, nir_channel(b, v, c), M, rb);
+   return nir_u2u16(b, nir_ishl_imm(b, p, 10 - M));
+}
+
+/* PONS v127d: G2 probe code of one channel, a 32-bit int <= 63 (exact in
+ * B10G11R11): 0 when Q == T, 1..15 Q above T by that many ulps, 16 + n
+ * below (n saturating at 15), | 32 when the other rounding direction misses
+ * T too.  q16 / q16alt: f16 bits of the value quantised with rb / rb ^ 1;
+ * t16: f16 bits of the texel; M: mantissa bits (6: R, G; 5: B). */
+static nir_def *
+pons_c2_probe_enc(nir_builder *b, nir_def *q16, nir_def *q16alt, nir_def *t16, unsigned M)
+{
+   nir_def *tp = nir_ushr_imm(b, nir_u2u32(b, t16), 10 - M);
+   nir_def *qp = nir_ushr_imm(b, nir_u2u32(b, q16), 10 - M);
+   nir_def *ap = nir_ushr_imm(b, nir_u2u32(b, q16alt), 10 - M);
+   nir_def *d = nir_isub(b, qp, tp);
+   nir_def *pos = nir_umin(b, d, nir_imm_int(b, 15));
+   nir_def *negd = nir_iadd_imm(b, nir_umin(b, nir_ineg(b, d), nir_imm_int(b, 15)), 16);
+   nir_def *e = nir_bcsel(b, nir_ieq(b, d, nir_imm_int(b, 0)), nir_imm_int(b, 0),
+                          nir_bcsel(b, nir_ilt(b, d, nir_imm_int(b, 0)), negd, pos));
+   return nir_ior(b, e, nir_bcsel(b, nir_ieq(b, ap, tp), nir_imm_int(b, 0),
+                                  nir_imm_int(b, 32)));
+}
+
+struct pons_c2_walk {
+   std::vector<nir_instr *> work;
+};
+
+/* PONS v127c: the slot-map nibbles of the sets not in used (all ones) */
+static inline uint32_t
+pons_c2_unused_slots(uint32_t used)
+{
+   uint32_t m = 0;
+   for (unsigned s = 0; s < 8; s++) {
+      if (!(used & (1u << s)))
+         m |= 0xfu << (4 * s);
+   }
+   return m;
+}
+
+static bool
+pons_c2_push_src(nir_src *src, void *data)
+{
+   ((struct pons_c2_walk *) data)->work.push_back(nir_def_instr(src->ssa));
+   return true;
+}
+
+static bool
+pons_c2_is_bary(nir_intrinsic_op op)
+{
+   return op == nir_intrinsic_load_barycentric_pixel ||
+          op == nir_intrinsic_load_barycentric_centroid ||
+          op == nir_intrinsic_load_barycentric_sample;
+}
+
+/* the consumer intrinsic that loads exactly what producer intrinsic `pi`
+ * loads (same varying slot/component/size/type and same barycentrics) */
+static nir_intrinsic_instr *
+pons_c2_find_input(nir_function_impl *ci, nir_intrinsic_instr *pi)
+{
+   nir_foreach_block(blk, ci) {
+      nir_foreach_instr(in, blk) {
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *c = nir_instr_as_intrinsic(in);
+         if (c->intrinsic != pi->intrinsic ||
+             c->def.num_components != pi->def.num_components ||
+             c->def.bit_size != pi->def.bit_size)
+            continue;
+         if (pons_c2_is_bary(pi->intrinsic)) {
+            if (nir_intrinsic_interp_mode(c) == nir_intrinsic_interp_mode(pi))
+               return c;
+            continue;
+         }
+         /* load_interpolated_input */
+         nir_io_semantics cs = nir_intrinsic_io_semantics(c);
+         nir_io_semantics ps = nir_intrinsic_io_semantics(pi);
+         if (cs.location != ps.location || cs.num_slots != ps.num_slots ||
+             cs.high_16bits != ps.high_16bits ||
+             nir_intrinsic_component(c) != nir_intrinsic_component(pi) ||
+             nir_intrinsic_dest_type(c) != nir_intrinsic_dest_type(pi) ||
+             !nir_src_is_const(c->src[1]) || !nir_src_is_const(pi->src[1]) ||
+             nir_src_as_uint(c->src[1]) != nir_src_as_uint(pi->src[1]))
+            continue;
+         nir_instr *cb = nir_def_instr(c->src[0].ssa);
+         nir_instr *pb = nir_def_instr(pi->src[0].ssa);
+         if (cb->type != nir_instr_type_intrinsic || pb->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *cbi = nir_instr_as_intrinsic(cb);
+         nir_intrinsic_instr *pbi = nir_instr_as_intrinsic(pb);
+         if (cbi->intrinsic != pbi->intrinsic || !pons_c2_is_bary(pbi->intrinsic) ||
+             nir_intrinsic_interp_mode(cbi) != nir_intrinsic_interp_mode(pbi))
+            continue;
+         return c;
+      }
+   }
+   return NULL;
+}
+
+static bool
+pons_c2_tex_reads_texels(const nir_tex_instr *t)
+{
+   switch (t->op) {
+   case nir_texop_txs:
+   case nir_texop_lod:
+   case nir_texop_query_levels:
+   case nir_texop_texture_samples:
+   case nir_texop_lod_bias:
+      return false;
+   default:
+      return true;
+   }
+}
+
+/* Stage-B splice.  cons / prod: the consumer / producer FS NIR, each after
+ * its own ir3_finalize_nir + ir3_nir_post_finalize (so every fp16 / taint
+ * decision is the one its own compile made).  The producer's single colour
+ * output (fp32 DATA0, single block, no kill) is backward-sliced; the slice
+ * may read only bindless resources, UBOs through them, and varyings that the
+ * consumer loads identically (mapped to the consumer's own loads, never
+ * cloned).  PONS v127c: the resources may come from any number of producer
+ * descriptor sets; set s is remapped to bindless slot pons_c2_slot(slots, s)
+ * (DXVK's merged layout splits views/samplers and UBOs into sets 0 and 1),
+ * a set without a slot refuses the splice, and so does a consumer that
+ * already uses one of the slots.
+ *  probe == false: the consumer's only texel read of (tex_set, tex_desc) --
+ *    the producer's render target -- is replaced by the slice's rgb
+ *    quantised to B10G11R11 (pons_c2_pack_uf), alpha 1.0: the exact texel a
+ *    sampler returns at its centre.
+ *  probe == true (G2 diagnostic): the read is kept; the consumer's colour
+ *    output becomes, per channel, enc(Q - T) where Q/T are the 11/10-bit
+ *    patterns of the emulated value and of the texel (0 equal, 1..15 Q
+ *    above by that many ulps, 16 + n below, n saturating at 15), plus 32
+ *    when the other rounding direction (rb ^ 1) does not give T either
+ *    (PONS v127d); at most 63, exact in B10G11R11. */
+static bool
+pons_c2_splice(nir_shader *cons, const nir_shader *prod, uint32_t slots,
+               unsigned tex_set, unsigned tex_desc, unsigned rb, bool probe,
+               char *why, size_t wl)
+{
+   const uint32_t slot_mask = pons_c2_slot_mask(slots);   /* PONS v127c */
+   nir_function_impl *pi = nir_shader_get_entrypoint((nir_shader *) prod);
+   nir_function_impl *ci = nir_shader_get_entrypoint(cons);
+   if (!pi || !ci) {
+      snprintf(why, wl, "no entrypoint");
+      return false;
+   }
+   nir_block *pb = nir_start_block(pi);
+   if (pb != nir_impl_last_block(pi)) {
+      snprintf(why, wl, "producer NIR has control flow");
+      return false;
+   }
+
+   /* producer: one fp32 DATA0 store covering rgb, no kill, no side effects */
+   nir_intrinsic_instr *st = NULL;
+   nir_foreach_instr(in, pb) {
+      if (in->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *ii = nir_instr_as_intrinsic(in);
+      if (ii->intrinsic == nir_intrinsic_store_output) {
+         nir_io_semantics sem = nir_intrinsic_io_semantics(ii);
+         if (st || sem.location != FRAG_RESULT_DATA0 ||
+             nir_intrinsic_component(ii) != 0 ||
+             (nir_intrinsic_write_mask(ii) & 7) != 7 ||
+             nir_intrinsic_src_type(ii) != nir_type_float32 ||
+             !nir_src_is_const(ii->src[1]) || nir_src_as_uint(ii->src[1]) != 0) {
+            snprintf(why, wl, "producer output is not one fp32 DATA0 rgb store");
+            return false;
+         }
+         st = ii;
+      } else if (!(nir_intrinsic_infos[ii->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE)) {
+         snprintf(why, wl, "producer has side effects / kill (%s)",
+                  nir_intrinsic_infos[ii->intrinsic].name);
+         return false;
+      }
+   }
+   if (!st || st->src[0].ssa->bit_size != 32 || st->src[0].ssa->num_components < 3) {
+      snprintf(why, wl, "producer colour store not found / not fp32 vec3+");
+      return false;
+   }
+   nir_def *val = st->src[0].ssa;
+
+   /* consumer: the texel read of the producer's RT and its colour store;
+    * every texel read must use a bindless handle with a constant index in
+    * tex_set, and the consumer must not use bindless set S itself */
+   nir_tex_instr *txl = NULL;
+   nir_intrinsic_instr *cst = NULL;
+   unsigned ntxl = 0;
+   nir_foreach_block(blk, ci) {
+      nir_foreach_instr(in, blk) {
+         if (in->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *r = nir_instr_as_intrinsic(in);
+            if (r->intrinsic == nir_intrinsic_bindless_resource_ir3 &&
+                (nir_intrinsic_desc_set(r) >= 32 ||
+                 (slot_mask & (1u << nir_intrinsic_desc_set(r))))) {
+               snprintf(why, wl, "consumer already uses bindless set %u (a producer slot)",
+                        nir_intrinsic_desc_set(r));
+               return false;
+            }
+            if (r->intrinsic == nir_intrinsic_store_output &&
+                nir_intrinsic_io_semantics(r).location == FRAG_RESULT_DATA0) {
+               if (cst) {
+                  snprintf(why, wl, "consumer has two DATA0 stores");
+                  return false;
+               }
+               cst = r;
+            }
+            continue;
+         }
+         if (in->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *t = nir_instr_as_tex(in);
+         if (!pons_c2_tex_reads_texels(t))
+            continue;
+         int hi = nir_tex_instr_src_index(t, nir_tex_src_texture_handle);
+         nir_instr *hin = hi >= 0 ? nir_def_instr(t->src[hi].src.ssa) : NULL;
+         nir_intrinsic_instr *r = (hin && hin->type == nir_instr_type_intrinsic) ?
+                                  nir_instr_as_intrinsic(hin) : NULL;
+         if (!r || r->intrinsic != nir_intrinsic_bindless_resource_ir3) {
+            snprintf(why, wl, "consumer: texel read (op %d) without a bindless handle",
+                     (int) t->op);
+            return false;
+         }
+         if (nir_intrinsic_desc_set(r) != tex_set)
+            continue;
+         if (!nir_src_is_const(r->src[0])) {
+            snprintf(why, wl, "consumer: dynamic descriptor index into set %u", tex_set);
+            return false;
+         }
+         if (nir_src_as_uint(r->src[0]) != tex_desc)
+            continue;
+         txl = t;
+         ntxl++;
+      }
+   }
+   if (ntxl != 1) {
+      snprintf(why, wl, "consumer: %u texel reads of (set %u, desc %u), expected 1",
+               ntxl, tex_set, tex_desc);
+      return false;
+   }
+   if ((txl->op != nir_texop_txl && txl->op != nir_texop_tex) || txl->is_shadow ||
+       nir_alu_type_get_base_type(txl->dest_type) != nir_type_float ||
+       nir_tex_instr_src_index(txl, nir_tex_src_offset) >= 0 ||
+       txl->def.num_components > 4 ||
+       (txl->def.bit_size != 32 && txl->def.bit_size != 16)) {
+      snprintf(why, wl, "consumer: read of (set %u, desc %u) is op %d %ux%u bit, "
+               "not a plain float txl/tex", tex_set, tex_desc, (int) txl->op,
+               (unsigned) txl->def.num_components, (unsigned) txl->def.bit_size);
+      return false;
+   }
+   if (probe && (!cst || cst->instr.block != txl->instr.block ||
+                 nir_intrinsic_src_type(cst) != nir_type_float32 ||
+                 cst->src[0].ssa->num_components != 4 || cst->src[0].ssa->bit_size != 32)) {
+      snprintf(why, wl, "probe: consumer colour store not found next to the read");
+      return false;
+   }
+
+   /* backward slice of the producer's colour value */
+   struct set *slice = _mesa_pointer_set_create(NULL);
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   uint32_t prod_used = 0;   /* PONS v127c: producer sets the slice reads */
+   const char *bad = NULL;
+   struct pons_c2_walk w;
+   w.work.push_back(nir_def_instr(val));
+   while (!w.work.empty() && !bad) {
+      nir_instr *in = w.work.back();
+      w.work.pop_back();
+      if (_mesa_set_search(slice, in))
+         continue;
+      _mesa_set_add(slice, in);
+      switch (in->type) {
+      case nir_instr_type_alu:
+      case nir_instr_type_load_const:
+      case nir_instr_type_undef:
+         nir_foreach_src(in, pons_c2_push_src, &w);
+         break;
+      case nir_instr_type_tex: {
+         nir_tex_instr *t = nir_instr_as_tex(in);
+         if (nir_tex_instr_src_index(t, nir_tex_src_texture_handle) < 0 ||
+             nir_tex_instr_src_index(t, nir_tex_src_texture_deref) >= 0 ||
+             nir_tex_instr_src_index(t, nir_tex_src_sampler_deref) >= 0 ||
+             nir_tex_instr_src_index(t, nir_tex_src_texture_offset) >= 0 ||
+             nir_tex_instr_src_index(t, nir_tex_src_sampler_offset) >= 0) {
+            bad = "producer slice has a non-bindless texture access";
+            break;
+         }
+         nir_foreach_src(in, pons_c2_push_src, &w);
+         break;
+      }
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(in);
+         switch (ii->intrinsic) {
+         case nir_intrinsic_bindless_resource_ir3: {
+            /* PONS v127c: any number of sets, each one needs a slot */
+            const unsigned ds = nir_intrinsic_desc_set(ii);
+            if (pons_c2_slot(slots, ds) == PONS_C2_NO_SLOT) {
+               snprintf(why, wl, "producer slice reads descriptor set %u, which has no "
+                        "bindless slot", ds);
+               bad = why;
+               break;
+            }
+            prod_used |= 1u << ds;
+            nir_foreach_src(in, pons_c2_push_src, &w);
+            break;
+         }
+         case nir_intrinsic_load_ubo: {
+            /* PONS v127c: only UBOs behind a bindless handle (remapped with
+             * it); a driver UBO index would mean the consumer's own */
+            nir_instr *hi = nir_def_instr(ii->src[0].ssa);
+            if (hi->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(hi)->intrinsic != nir_intrinsic_bindless_resource_ir3) {
+               bad = "producer slice has a UBO load without a bindless handle";
+               break;
+            }
+            nir_foreach_src(in, pons_c2_push_src, &w);
+            break;
+         }
+         case nir_intrinsic_load_frag_coord:
+            nir_foreach_src(in, pons_c2_push_src, &w);
+            break;
+         case nir_intrinsic_load_interpolated_input:
+         case nir_intrinsic_load_barycentric_pixel:
+         case nir_intrinsic_load_barycentric_centroid:
+         case nir_intrinsic_load_barycentric_sample: {
+            /* mapped to the consumer's identical load, sources not needed */
+            nir_intrinsic_instr *c = pons_c2_find_input(ci, ii);
+            if (!c) {
+               bad = "consumer does not load a varying the producer reads";
+               break;
+            }
+            _mesa_hash_table_insert(remap, &ii->def, &c->def);
+            break;
+         }
+         default:
+            snprintf(why, wl, "producer slice depends on %s",
+                     nir_intrinsic_infos[ii->intrinsic].name);
+            bad = why;
+            break;
+         }
+         break;
+      }
+      default:
+         bad = "producer slice has an unsupported instruction type";
+         break;
+      }
+   }
+   if (!bad && !prod_used)
+      bad = "producer slice reads no descriptor";
+   if (bad) {
+      if (bad != why)
+         snprintf(why, wl, "%s", bad);
+      _mesa_hash_table_destroy(remap, NULL);
+      _mesa_set_destroy(slice, NULL);
+      return false;
+   }
+
+   /* clone in producer order, right before the read (or the colour store) */
+   nir_builder b = nir_builder_at(nir_before_instr(probe ? &cst->instr : &txl->instr));
+   unsigned ncl = 0;
+   nir_foreach_instr(in, pb) {
+      if (!_mesa_set_search(slice, in))
+         continue;
+      if (in->type == nir_instr_type_intrinsic &&
+          _mesa_hash_table_search(remap, &nir_instr_as_intrinsic(in)->def))
+         continue;   /* mapped varying / barycentrics */
+      nir_instr *ni = nir_instr_clone_deep(cons, in, remap);
+      if (ni->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(ni);
+         if (ii->intrinsic == nir_intrinsic_bindless_resource_ir3)   /* PONS v127c */
+            nir_intrinsic_set_desc_set(ii, pons_c2_slot(slots, nir_intrinsic_desc_set(ii)));
+      }
+      nir_builder_instr_insert(&b, ni);
+      ncl++;
+   }
+   struct hash_entry *he = _mesa_hash_table_search(remap, val);
+   if (!he) {
+      snprintf(why, wl, "producer value not cloned");
+      _mesa_hash_table_destroy(remap, NULL);
+      _mesa_set_destroy(slice, NULL);
+      return false;
+   }
+   nir_def *v = (nir_def *) he->data;
+   const bool was_txl = txl->op == nir_texop_txl;
+   const unsigned rbits = txl->def.bit_size;
+
+   nir_def *q16[4];
+   unsigned nfast = 0;
+   for (unsigned c = 0; c < 3; c++) {
+      bool fast = false;
+      q16[c] = pons_c2_quant16(&b, v, c, rb, &fast);
+      nfast += fast ? 1 : 0;
+   }
+   q16[3] = nir_imm_intN_t(&b, 0x3c00, 16);   /* alpha 1.0 */
+
+   if (!probe) {
+      nir_def *comp[4];
+      for (unsigned c = 0; c < txl->def.num_components; c++)
+         comp[c] = txl->def.bit_size == 16 ? q16[c] : nir_f2f32(&b, q16[c]);
+      nir_def *rep = nir_vec(&b, comp, txl->def.num_components);
+      nir_def_rewrite_uses(&txl->def, rep);
+      nir_instr_remove(&txl->instr);
+   } else {
+      nir_def *enc[4];
+      for (unsigned c = 0; c < 3; c++) {
+         const unsigned M = c < 2 ? 6 : 5;
+         /* PONS v127d: the other rounding direction too (rb ^ 1) */
+         bool afast = false;
+         nir_def *q16alt = pons_c2_quant16(&b, v, c, rb ^ 1u, &afast);
+         nir_def *t = c < txl->def.num_components ? nir_channel(&b, &txl->def, c)
+                                                  : nir_imm_intN_t(&b, 0, txl->def.bit_size);
+         nir_def *t16 = txl->def.bit_size == 16 ? t : nir_f2f16_rtne(&b, t);
+         enc[c] = nir_u2f32(&b, pons_c2_probe_enc(&b, q16[c], q16alt, t16, M));
+      }
+      enc[3] = nir_imm_float(&b, 1.0f);
+      nir_src_rewrite(&cst->src[0], nir_vec(&b, enc, 4));
+   }
+
+   nir_progress(true, ci, nir_metadata_none);
+   NIR_PASS(_, cons, nir_opt_dce);
+   _mesa_hash_table_destroy(remap, NULL);
+   _mesa_set_destroy(slice, NULL);
+   char sm[96];
+   snprintf(why, wl, "ok: %s(set %u, desc %u) <- %u producer instrs (producer set->slot %s), "
+            "%u-bit read, %u/3 f16 quantisers, rb=%u%s", was_txl ? "txl" : "tex",
+            tex_set, tex_desc, ncl,
+            pons_c2_slots_str(slots | pons_c2_unused_slots(prod_used), sm, sizeof(sm)),
+            rbits, nfast, rb, probe ? ", probe + alt rb^1" : "");
+   return true;
+}
+/* ==== end PONS v127 C2 core ============================================== */
+
+/* ==== PONS v130 C2b core (pure NIR; shared verbatim with c2b_offline) ====
+ * Stage-B splice of a producer WITH control flow -- MB#2 (fs.98748a8e:
+ * "if |v_tile|^2 > 0.25 { blur taps along the velocity } else { centre
+ * texel }", phis, then DATA0) -- into the consumer: the producer's whole body
+ * is cloned right before the consumer's only texel read of (tex_set,
+ * tex_desc), and that read is replaced by the producer's DATA0 rgb quantised
+ * to B10G11R11 (pons_c2_quant16, rb) with alpha 1.0: C2's replacement, for
+ * a value that is a phi.
+ *  - The producer may also write FRAG_RESULT_SAMPLE_MASK: Turnip's
+ *    alpha-to-coverage emulation (tu_emulate_alpha_to_coverage, GPL FS
+ *    libraries), all ones when the draw runs with alpha to coverage off,
+ *    which the command side checks (pons_fuse_check_plain_rgb).  That store
+ *    is dropped and the producer copy DCE'd before anything is checked.
+ *  - What is left may read only: bindless textures / samplers / UBOs of sets
+ *    with a slot (remapped), the frag coord, and varyings + barycentrics the
+ *    consumer loads identically (mapped to the consumer's own loads, never
+ *    cloned).  No other intrinsic with side effects, no return / halt; the
+ *    DATA0 store must be in the producer's last top-level block.
+ *  - probe: the read is kept and the consumer's colour becomes enc(Q - T)
+ *    per channel (pons_c2_probe_enc, both rounding directions), as C2's. */
+static bool
+pons_c2b_splice(nir_shader *cons, const nir_shader *prod, uint32_t slots,
+                unsigned tex_set, unsigned tex_desc, unsigned rb, bool probe,
+                char *why, size_t wl)
+{
+   const uint32_t slot_mask = pons_c2_slot_mask(slots);
+   nir_function_impl *ci = nir_shader_get_entrypoint(cons);
+   if (!ci || !nir_shader_get_entrypoint((nir_shader *) prod)) {
+      snprintf(why, wl, "no entrypoint");
+      return false;
+   }
+   nir_shader *pc = nir_shader_clone(NULL, prod);
+   nir_function_impl *pi = nir_shader_get_entrypoint(pc);
+   const char *bad = NULL;
+   nir_intrinsic_instr *st = NULL;
+   unsigned nsm = 0, nblk = 0;
+   nir_foreach_block(blk, pi) {
+      nblk++;
+      nir_foreach_instr_safe(in, blk) {
+         if (in->type == nir_instr_type_jump) {
+            const nir_jump_type jt = nir_instr_as_jump(in)->type;
+            if (jt != nir_jump_break && jt != nir_jump_continue)
+               bad = "producer has a return / halt";
+            continue;
+         }
+         if (in->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(in);
+         if (ii->intrinsic == nir_intrinsic_store_output) {
+            nir_io_semantics sem = nir_intrinsic_io_semantics(ii);
+            if (sem.location == FRAG_RESULT_SAMPLE_MASK) {
+               nir_instr_remove(in);   /* A2C emulation, all ones (a2c off) */
+               nsm++;
+               continue;
+            }
+            if (st || sem.location != FRAG_RESULT_DATA0 || blk != nir_impl_last_block(pi) ||
+                nir_intrinsic_component(ii) != 0 || (nir_intrinsic_write_mask(ii) & 7) != 7 ||
+                nir_intrinsic_src_type(ii) != nir_type_float32 ||
+                !nir_src_is_const(ii->src[1]) || nir_src_as_uint(ii->src[1]) != 0)
+               bad = "producer outputs are not one top-level fp32 DATA0 rgb store "
+                     "(+ the sample mask)";
+            st = ii;
+         } else if (!(nir_intrinsic_infos[ii->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE)) {
+            bad = "producer has side effects / kill";
+         }
+      }
+   }
+   if (!bad && (!st || st->src[0].ssa->bit_size != 32 || st->src[0].ssa->num_components < 3))
+      bad = "producer colour store not found / not fp32 vec3+";
+   if (!bad) {
+      nir_progress(true, pi, nir_metadata_none);
+      NIR_PASS(_, pc, nir_opt_dce);
+      nir_foreach_block(blk, pi) {
+         nir_foreach_instr(in, blk) {
+            if (bad)
+               break;
+            if (in->type == nir_instr_type_tex) {
+               nir_tex_instr *t = nir_instr_as_tex(in);
+               if (nir_tex_instr_src_index(t, nir_tex_src_texture_handle) < 0 ||
+                   nir_tex_instr_src_index(t, nir_tex_src_texture_deref) >= 0 ||
+                   nir_tex_instr_src_index(t, nir_tex_src_sampler_deref) >= 0 ||
+                   nir_tex_instr_src_index(t, nir_tex_src_texture_offset) >= 0 ||
+                   nir_tex_instr_src_index(t, nir_tex_src_sampler_offset) >= 0)
+                  bad = "producer has a non-bindless texture access";
+               continue;
+            }
+            if (in->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *ii = nir_instr_as_intrinsic(in);
+            switch (ii->intrinsic) {
+            case nir_intrinsic_bindless_resource_ir3:
+               if (pons_c2_slot(slots, nir_intrinsic_desc_set(ii)) == PONS_C2_NO_SLOT) {
+                  snprintf(why, wl, "MB producer reads descriptor set %u, which has no "
+                           "bindless slot", nir_intrinsic_desc_set(ii));
+                  bad = why;
+               }
+               break;
+            case nir_intrinsic_load_ubo: {
+               nir_instr *hi = nir_def_instr(ii->src[0].ssa);
+               if (hi->type != nir_instr_type_intrinsic ||
+                   nir_instr_as_intrinsic(hi)->intrinsic != nir_intrinsic_bindless_resource_ir3)
+                  bad = "MB producer has a UBO load without a bindless handle";
+               break;
+            }
+            case nir_intrinsic_store_output:
+            case nir_intrinsic_load_frag_coord:
+            case nir_intrinsic_load_interpolated_input:
+            case nir_intrinsic_load_barycentric_pixel:
+            case nir_intrinsic_load_barycentric_centroid:
+            case nir_intrinsic_load_barycentric_sample:
+               break;
+            default:
+               snprintf(why, wl, "MB producer depends on %s",
+                        nir_intrinsic_infos[ii->intrinsic].name);
+               bad = why;
+               break;
+            }
+         }
       }
    }
 
-   struct ir3_const_allocations const_allocs = {};
-   NIR_PASS(_, nir, tu_lower_io, dev, shader, ir3_key, layout,
-            key->read_only_input_attachments, key->dynamic_renderpass,
-            &const_allocs);
+   /* consumer: the texel read of the MB RT and its colour store (C2's rules) */
+   nir_tex_instr *txl = NULL;
+   nir_intrinsic_instr *cst = NULL;
+   unsigned ntxl = 0;
+   if (!bad) {
+      nir_foreach_block(blk, ci) {
+         nir_foreach_instr(in, blk) {
+            if (bad)
+               break;
+            if (in->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *r = nir_instr_as_intrinsic(in);
+               if (r->intrinsic == nir_intrinsic_bindless_resource_ir3 &&
+                   (nir_intrinsic_desc_set(r) >= 32 ||
+                    (slot_mask & (1u << nir_intrinsic_desc_set(r))))) {
+                  snprintf(why, wl, "consumer already uses bindless set %u (an MB slot)",
+                           nir_intrinsic_desc_set(r));
+                  bad = why;
+               } else if (r->intrinsic == nir_intrinsic_store_output &&
+                          nir_intrinsic_io_semantics(r).location == FRAG_RESULT_DATA0) {
+                  if (cst)
+                     bad = "consumer has two DATA0 stores";
+                  cst = r;
+               }
+               continue;
+            }
+            if (in->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *t = nir_instr_as_tex(in);
+            if (!pons_c2_tex_reads_texels(t))
+               continue;
+            int hi = nir_tex_instr_src_index(t, nir_tex_src_texture_handle);
+            nir_instr *hin = hi >= 0 ? nir_def_instr(t->src[hi].src.ssa) : NULL;
+            nir_intrinsic_instr *r = (hin && hin->type == nir_instr_type_intrinsic) ?
+                                     nir_instr_as_intrinsic(hin) : NULL;
+            if (!r || r->intrinsic != nir_intrinsic_bindless_resource_ir3) {
+               bad = "consumer: texel read without a bindless handle";
+               continue;
+            }
+            if (nir_intrinsic_desc_set(r) != tex_set)
+               continue;
+            if (!nir_src_is_const(r->src[0])) {
+               bad = "consumer: dynamic descriptor index into the MB RT set";
+               continue;
+            }
+            if (nir_src_as_uint(r->src[0]) != tex_desc)
+               continue;
+            txl = t;
+            ntxl++;
+         }
+      }
+   }
+   if (!bad && ntxl != 1) {
+      snprintf(why, wl, "consumer: %u texel reads of (set %u, desc %u), expected 1",
+               ntxl, tex_set, tex_desc);
+      bad = why;
+   }
+   if (!bad && ((txl->op != nir_texop_txl && txl->op != nir_texop_tex) || txl->is_shadow ||
+                nir_alu_type_get_base_type(txl->dest_type) != nir_type_float ||
+                nir_tex_instr_src_index(txl, nir_tex_src_offset) >= 0 ||
+                txl->def.num_components > 4 ||
+                (txl->def.bit_size != 32 && txl->def.bit_size != 16)))
+      bad = "consumer: read of the MB RT is not a plain float txl/tex";
+   /* probe: T is used at the colour store, so the read's block must
+    * dominate the store's: both top-level blocks of the consumer, in order
+    * (fadeed33 reads the MB RT before its glow "if", stores after it) */
+   if (!bad && probe)
+      nir_index_blocks(ci);
+   if (!bad && probe && (!cst ||
+                         cst->instr.block->cf_node.parent != &ci->cf_node ||
+                         txl->instr.block->cf_node.parent != &ci->cf_node ||
+                         cst->instr.block->index < txl->instr.block->index ||
+                         nir_intrinsic_src_type(cst) != nir_type_float32 ||
+                         cst->src[0].ssa->num_components != 4 ||
+                         cst->src[0].ssa->bit_size != 32))
+      bad = "probe: consumer colour store not found after the read at the top level";
 
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   /* clone the producer body into the consumer; varyings -> the consumer's */
+   nir_function_impl *copy = NULL;
+   nir_intrinsic_instr *cst2 = NULL;
+   std::vector<std::pair<nir_intrinsic_instr *, nir_intrinsic_instr *>> vmap;
+   unsigned ncl = 0;
+   if (!bad) {
+      copy = nir_function_impl_clone(cons, pi);
+      nir_foreach_block(blk, copy) {
+         nir_foreach_instr(in, blk) {
+            ncl++;
+            if (in->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *ii = nir_instr_as_intrinsic(in);
+            if (ii->intrinsic == nir_intrinsic_store_output) {
+               cst2 = ii;
+            } else if (ii->intrinsic == nir_intrinsic_bindless_resource_ir3) {
+               nir_intrinsic_set_desc_set(ii, pons_c2_slot(slots, nir_intrinsic_desc_set(ii)));
+            } else if (ii->intrinsic == nir_intrinsic_load_interpolated_input ||
+                       pons_c2_is_bary(ii->intrinsic)) {
+               nir_intrinsic_instr *c = pons_c2_find_input(ci, ii);
+               if (!c)
+                  bad = "consumer does not load a varying the MB producer reads";
+               else
+                  vmap.push_back(std::make_pair(ii, c));
+            }
+         }
+      }
+      if (!bad && !cst2)
+         bad = "MB producer colour store not cloned";
+   }
+   if (bad) {
+      if (bad != why)
+         snprintf(why, wl, "%s", bad);
+      ralloc_free(pc);
+      return false;
+   }
+   for (auto &m : vmap)
+      nir_def_rewrite_uses(&m.first->def, &m.second->def);
+   for (auto &m : vmap)
+      nir_instr_remove(&m.first->instr);
+   nir_def *v = cst2->src[0].ssa;
+   nir_instr_remove(&cst2->instr);
+   nir_cf_list body;
+   nir_cf_list_extract(&body, &copy->body);
+   nir_cf_reinsert(&body, nir_before_instr(&txl->instr));
 
+   nir_builder b = nir_builder_at(nir_before_instr(&txl->instr));
+   const bool was_txl = txl->op == nir_texop_txl;
+   const unsigned rbits = txl->def.bit_size;
+   nir_def *q16[4];
+   unsigned nfast = 0;
+   for (unsigned c = 0; c < 3; c++) {
+      bool fast = false;
+      q16[c] = pons_c2_quant16(&b, v, c, rb, &fast);
+      nfast += fast ? 1 : 0;
+   }
+   q16[3] = nir_imm_intN_t(&b, 0x3c00, 16);   /* alpha 1.0 */
+   if (!probe) {
+      nir_def *comp[4];
+      for (unsigned c = 0; c < txl->def.num_components; c++)
+         comp[c] = txl->def.bit_size == 16 ? q16[c] : nir_f2f32(&b, q16[c]);
+      nir_def *rep = nir_vec(&b, comp, txl->def.num_components);
+      nir_def_rewrite_uses(&txl->def, rep);
+      nir_instr_remove(&txl->instr);
+   } else {
+      b.cursor = nir_before_instr(&cst->instr);
+      nir_def *enc[4];
+      for (unsigned c = 0; c < 3; c++) {
+         const unsigned M = c < 2 ? 6 : 5;
+         bool afast = false;
+         nir_def *q16alt = pons_c2_quant16(&b, v, c, rb ^ 1u, &afast);
+         nir_def *t = c < txl->def.num_components ? nir_channel(&b, &txl->def, c)
+                                                  : nir_imm_intN_t(&b, 0, txl->def.bit_size);
+         nir_def *t16 = txl->def.bit_size == 16 ? t : nir_f2f16_rtne(&b, t);
+         enc[c] = nir_u2f32(&b, pons_c2_probe_enc(&b, q16[c], q16alt, t16, M));
+      }
+      enc[3] = nir_imm_float(&b, 1.0f);
+      nir_src_rewrite(&cst->src[0], nir_vec(&b, enc, 4));
+   }
+   nir_progress(true, ci, nir_metadata_none);
+   NIR_PASS(_, cons, nir_opt_dce);
+   cons->info.uses_resource_info_query |= pc->info.uses_resource_info_query;
+   cons->info.bit_sizes_float |= pc->info.bit_sizes_float;
+   cons->info.bit_sizes_int |= pc->info.bit_sizes_int;
+   char sm[96];
+   snprintf(why, wl, "ok: MB %s(set %u, desc %u) <- %u producer instrs in %u blocks "
+            "(control flow, %u sample-mask store dropped), MB set->slot %s, %u-bit read, "
+            "%u/3 f16 quantisers, rb=%u%s", was_txl ? "txl" : "tex", tex_set, tex_desc,
+            ncl, nblk, nsm, pons_c2_slots_str(slots, sm, sizeof(sm)), rbits, nfast, rb,
+            probe ? ", probe + alt rb^1" : "");
+   ralloc_free(pc);
+   return true;
+}
+/* ==== end PONS v130 C2b core ============================================= */
+
+/* ==== PONS v127 C2: bloom upsample (6b5fcec3 @ full res) -> bloom composite
+ * (fadeed33, 0546) fusion, shader side.  See c2_howto.md.
+ * TU_FUSE_BLOOM=1 safe (producer draw kept, consumer fused), =2 aggressive
+ * (producer draw skipped: its RT is read by nothing else, G1), =9 G2 check.
+ * Default off: every hook is behind pons_c2_mode() (cached int).
+ *
+ * Both FS NIRs are captured at the C1 capture point.  The fused consumer is
+ * built at "stage B": producer and consumer each go through ir3_finalize_nir
+ * + ir3_nir_post_finalize on their own -- so every Pons fp16 narrowing /
+ * taint decision is exactly the one its own compile makes -- then the
+ * producer's colour slice replaces the consumer's read of the producer's RT,
+ * quantised to B10G11R11 the way the RB does (pons_c2_splice), and only
+ * ir3_nir_lower_variant + the backend run on the result. */
+static const char PONS_C2_PROD_FS[] = "fs.6b5fcec32ca2b17cbaf5bb2834dc3272";
+static const char PONS_C2_CONS_FS[] = "fs.fadeed33774474714d504c9a7460b688";
+/* PONS v130 C2b: the motion-blur FS (MB#1 and MB#2 run it; MB#2's output is
+ * read 1:1 by fadeed33 only, G1) */
+static const char PONS_C2B_MB_FS[] = "fs.98748a8e9dd01e1c0a7ff6b62557ab8b";
+
+int
+pons_c2b_mode(void)
+{
+   static int s = -1;
+   if (__builtin_expect(s < 0, 0)) {
+      int m = pons_c1_env_int("TU_FUSE_MB", 0);
+      if (m != 1 && m != 2 && m != 9)
+         m = 0;
+      if (m && !pons_c2_mode()) {
+         fprintf(stderr, "[TU_FUSE_MB] mode=%d ignored: C2b rides on C2, set TU_FUSE_BLOOM=1|2|9 "
+                 "(PONS v130)\n", m);
+         m = 0;
+      } else if (m == 2 && pons_c2_mode() != 2) {
+         fprintf(stderr, "[TU_FUSE_MB] mode=2 needs TU_FUSE_BLOOM=2 (the MB skip shares C2h's "
+                 "skip slot): running as mode 1\n");
+         m = 1;
+      }
+      if (m)
+         fprintf(stderr, "[TU_FUSE_MB] mode=%d (%s), TU_FUSE_BLOOM=%d, rb=%u (PONS v130)\n", m,
+                 m == 1 ? "safe: MB#2 kept, composite fused with bloom + MB#2" :
+                 m == 2 ? "aggressive: MB#2 draw skipped, composite fused" :
+                          "G2: original frame + orig / bloom+MB fused / MB probe scratch compare",
+                 pons_c2_mode(), pons_c2_rb());
+      s = m;
+   }
+   return s;
+}
+
+bool
+pons_c2b_log_on(void)
+{
+   static int s = -1;
+   if (s < 0)
+      s = pons_c1_env_int("TU_FUSE_MB_LOG", 0) ? 1 : 0;
+   return s == 1;
+}
+
+bool
+pons_c2b_probe_on(void)
+{
+   static int s = -1;
+   if (s < 0)
+      s = (pons_c2b_mode() == 9 && pons_c1_env_int("TU_FUSE_MB_G2_PROBE", 1)) ? 1 : 0;
+   return s == 1;
+}
+
+int
+pons_c2_mode(void)
+{
+   static int s = -1;
+   if (__builtin_expect(s < 0, 0)) {
+      int m = pons_c1_env_int("TU_FUSE_BLOOM", 0);
+      if (m != 1 && m != 2 && m != 9)
+         m = 0;
+      if (m)
+         fprintf(stderr, "[TU_FUSE_BLOOM] mode=%d (%s), rb=%u (B10G11R11 RB emulation: %s%s%s; "
+                 "PONS v127d)\n", m,
+                 m == 1 ? "safe: producer kept, consumer fused" :
+                 m == 2 ? "aggressive: producer draw skipped, consumer fused" :
+                          "G2: original frame + orig/fused/probe scratch compare",
+                 pons_c2_rb(),
+                 (pons_c2_rb() & 1) ? "round toward zero" : "round to nearest even",
+                 (pons_c2_rb() & 2) ? ", denormals flushed" : ", denormals kept",
+                 (pons_c2_rb() & 4) ? ", overflow -> Inf" : "");
+      s = m;
+   }
+   return s;
+}
+
+/* B10G11R11 rounding knobs, see pons_c2_pack_uf.  PONS v127d: default 1 =
+ * round toward zero, denormals kept, for every layout.  The v127c G2 probe
+ * on battle frames (merged layout, rb=0) was +1 ulp in up to 17 % of all
+ * pixels and never -1: the RNE emulation sat above an RB that truncates the
+ * exact f16 the producer hands it (cov.f16f32 of its mad.f16 chain).  The
+ * GPL "EXACT" samples were all-black frames.  TU_FUSE_BLOOM_RB=0 restores
+ * v127c's round to nearest even. */
+unsigned
+pons_c2_rb(void)
+{
+   static int s = -1;
+   if (s < 0)
+      s = pons_c1_env_int("TU_FUSE_BLOOM_RB", 1) & 7;
+   return (unsigned) s;
+}
+
+bool
+pons_c2_log_on(void)
+{
+   static int s = -1;
+   if (s < 0)
+      s = pons_c1_env_int("TU_FUSE_BLOOM_LOG", 0) ? 1 : 0;
+   return s == 1;
+}
+
+bool
+pons_c2_probe_on(void)
+{
+   static int s = -1;
+   if (s < 0)
+      s = (pons_c2_mode() == 9 && pons_c1_env_int("TU_FUSE_BLOOM_G2_PROBE", 1)) ? 1 : 0;
+   return s == 1;
+}
+
+unsigned
+pons_c2_set_idx(struct tu_device *dev)
+{
+   static int ov = -2;
+   if (ov == -2)
+      ov = pons_c1_env_int("TU_FUSE_BLOOM_SET", -1);
+   unsigned usable = dev->physical_device->usable_sets;
+   if (ov >= 0 && (unsigned) ov < usable)
+      return (unsigned) ov;
+   return usable - 1;
+}
+
+/* 1 = producer, 2 = consumer, from the DXVK name in the SPIR-V */
+int
+pons_c2_spirv_kind(const VkPipelineShaderStageCreateInfo *si)
+{
+   if (pons_fuse_spirv_has(si, PONS_C2_PROD_FS))
+      return 1;
+   if (pons_fuse_spirv_has(si, PONS_C2_CONS_FS))
+      return 2;
+   if (pons_c2b_mode() && pons_fuse_spirv_has(si, PONS_C2B_MB_FS))
+      return 3;   /* PONS v130 C2b */
+   return 0;
+}
+
+int
+pons_c2_nir_kind(const nir_shader *nir)
+{
+   if (!nir || nir->info.stage != MESA_SHADER_FRAGMENT || !nir->info.name)
+      return 0;
+   if (!strcmp(nir->info.name, PONS_C2_PROD_FS))
+      return 1;
+   if (!strcmp(nir->info.name, PONS_C2_CONS_FS))
+      return 2;
+   if (pons_c2b_mode() && !strcmp(nir->info.name, PONS_C2B_MB_FS))
+      return 3;   /* PONS v130 C2b */
+   return 0;
+}
+
+/* ==== PONS v128 C4: 1:1 copy elision (TU_FUSE_COPY), shader side ==========
+ * TU_FUSE_COPY=1 safe (readers sample the copy source, copy kept), =2
+ * aggressive (copy draw skipped when every reader was redirected), =9 G2.
+ * Default off.  The copy FS (fs.7757ee30: one linear txl of its source at the
+ * clamped pixel-centre UV, output = the texel) is only tagged on its
+ * tu_shader at pipeline creation, from the DXVK name in the SPIR-V (or in the
+ * retained NIR of a link-time-optimised pipeline): nothing is compiled
+ * differently, the command side does the rest (tu_cmd_buffer.cc). */
+static const char PONS_C4_COPY_FS[] = "fs.7757ee309e24c52d84ffeb26a5bd0d04";
+
+int
+pons_c4_mode(void)
+{
+   static int s = -1;
+   if (__builtin_expect(s < 0, 0)) {
+      int m = pons_c1_env_int("TU_FUSE_COPY", 0);
+      if (m != 1 && m != 2 && m != 9)
+         m = 0;
+      if (m)
+         fprintf(stderr, "[TU_FUSE_COPY] mode=%d (%s)\n", m,
+                 m == 1 ? "safe: readers sample the copy source, copy kept" :
+                 m == 2 ? "aggressive: readers sample the copy source, copy draw skipped" :
+                          "G2: original frame + copy/reader scratch compare");
+      s = m;
+   }
+   return s;
+}
+
+bool
+pons_c4_log_on(void)
+{
+   static int s = -1;
+   if (s < 0)
+      s = pons_c1_env_int("TU_FUSE_COPY_LOG", 0) ? 1 : 0;
+   return s == 1;
+}
+
+bool
+pons_c4_is_copy_fs(const VkPipelineShaderStageCreateInfo *si, const nir_shader *nir)
+{
+   if (pons_fuse_spirv_has(si, PONS_C4_COPY_FS))
+      return true;
+   return nir && nir->info.stage == MESA_SHADER_FRAGMENT && nir->info.name &&
+          !strcmp(nir->info.name, PONS_C4_COPY_FS);
+}
+/* ==== end PONS v128 C4 (shader side) ====================================== */
+
+struct pons_c2_fused_entry {
+   uint64_t prod_id;
+   uint32_t slots;                        /* PONS v127c: producer set -> slot */
+   uint8_t set, probe;
+   uint16_t desc;
+   /* PONS v130 C2b: + MB#2 (mb_id 0: none) */
+   uint64_t mb_id;
+   uint32_t mb_slots;
+   uint8_t mb_set, mb_probe;
+   uint16_t mb_desc;
+   struct tu_shader *sh;                  /* ref held; NULL = failed, see why */
+   char why[320];
+};
+
+struct pons_c2_fs_ext {
+   struct tu_device *dev;
+   uint8_t kind;                          /* 1 producer, 2 consumer */
+   uint32_t set_mask;                     /* PONS v127c: descriptor sets the NIR reads */
+   uint64_t id;
+   nir_shader *nir;                       /* post-lowering NIR (stage A) */
+   nir_shader *nir_b;                     /* producer: after post_finalize */
+   char nir_b_why[120];
+   struct tu_shader_key key;
+   struct ir3_shader_key ir3_key;
    struct ir3_shader_nir_options nir_options;
-   init_ir3_nir_options(&nir_options, key);
+   struct ir3_const_allocations const_allocs;
+   struct tu_const_state const_state;
+   int dynamic_descriptor_sizes[MAX_SETS];
+   uint8_t active_desc_sets;
+   bool per_layer_viewport;
+   char fs_snap[sizeof(((struct tu_shader *) 0)->fs)];
+   uint8_t lay_nsets, lay_holes;
+   unsigned nfused;
+   struct pons_c2_fused_entry fused[16];   /* PONS v130 C2b: was 8 */
+   struct pons_fuse_prog_cache progs;
+};
 
+static struct {
+   std::mutex mtx;
+   uint64_t next_id;
+   std::vector<struct pons_c2_fs_ext *> exts;
+} s_c2;
+
+bool
+pons_c2_need_compile(const struct tu_shader *fs)
+{
+   return fs && !__atomic_load_n(&fs->pons_c2, __ATOMIC_ACQUIRE);
+}
+
+/* PONS v127c: mask of the descriptor sets the bindless resources of the NIR
+ * use (bit 31: a set index >= 31); DXVK's merged layout gives the bloom FS
+ * two (views + samplers in set 0, UBOs in set 1), GPL independent sets one */
+static uint32_t
+pons_c2_set_mask(const nir_shader *nir)
+{
+   uint32_t m = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr(in, blk) {
+            if (in->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *r = nir_instr_as_intrinsic(in);
+            if (r->intrinsic != nir_intrinsic_bindless_resource_ir3)
+               continue;
+            const unsigned s = nir_intrinsic_desc_set(r);
+            m |= s < 31 ? 1u << s : 1u << 31;
+         }
+      }
+   }
+   return m;
+}
+
+static void
+pons_c2_capture(struct tu_device *dev, struct tu_shader *shader, nir_shader *nir,
+                const struct tu_shader_key *key, const struct ir3_shader_key *ir3_key,
+                const struct ir3_shader_nir_options *nir_options,
+                const struct ir3_const_allocations *const_allocs,
+                const struct tu_pipeline_layout *layout)
+{
+   const int kind = pons_c2_nir_kind(nir);
+   if (!kind || __atomic_load_n(&shader->pons_c2, __ATOMIC_ACQUIRE))
+      return;
+   struct pons_c2_fs_ext *ext =
+      (struct pons_c2_fs_ext *) calloc(1, sizeof(struct pons_c2_fs_ext));
+   if (!ext)
+      return;
+   ext->dev = dev;
+   ext->kind = (uint8_t) kind;
+   ext->nir = nir_shader_clone(NULL, nir);
+   ext->set_mask = pons_c2_set_mask(nir);
+   ext->key = *key;
+   ext->ir3_key = *ir3_key;
+   ext->nir_options = *nir_options;
+   ext->const_allocs = *const_allocs;
+   ext->const_state = shader->const_state;
+   memcpy(ext->dynamic_descriptor_sizes, shader->dynamic_descriptor_sizes,
+          sizeof(ext->dynamic_descriptor_sizes));
+   ext->active_desc_sets = shader->active_desc_sets;
+   ext->per_layer_viewport = shader->per_layer_viewport;
+   memcpy(ext->fs_snap, &shader->fs, sizeof(ext->fs_snap));
+   ext->lay_nsets = (uint8_t) layout->num_sets;
+   for (unsigned i = 0; i < layout->num_sets; i++) {
+      if (!layout->set[i].layout)
+         ext->lay_holes |= (uint8_t) (1u << i);
+   }
+   {
+      std::lock_guard<std::mutex> g(s_c2.mtx);
+      ext->id = ++s_c2.next_id;
+      s_c2.exts.push_back(ext);
+   }
+   __atomic_store_n(&shader->pons_c2, (void *) ext, __ATOMIC_RELEASE);
+   fprintf(stderr, "[TU_FUSE_BLOOM] captured %s FS NIR #%llu (float_controls=0x%x, layout %s "
+           "nsets=%u holes=0x%x%s, reads sets 0x%x)\n",
+           kind == 1 ? "producer" : kind == 3 ? "MB producer (C2b)" : "consumer",
+           (unsigned long long) ext->id, (unsigned) nir->info.float_controls_execution_mode,
+           ext->lay_holes ? "independent" : "merged", (unsigned) ext->lay_nsets,
+           (unsigned) ext->lay_holes,
+           layout->num_sets > pons_c2_set_idx(dev) ? ", WARNING: layout includes set S" : "",
+           (unsigned) ext->set_mask);
+}
+
+void
+pons_c2_ext_free(struct tu_device *dev, void *p)
+{
+   struct pons_c2_fs_ext *ext = (struct pons_c2_fs_ext *) p;
+   if (!ext)
+      return;
+   {
+      std::lock_guard<std::mutex> g(s_c2.mtx);
+      for (size_t i = 0; i < s_c2.exts.size(); i++) {
+         if (s_c2.exts[i] == ext) {
+            s_c2.exts.erase(s_c2.exts.begin() + i);
+            break;
+         }
+      }
+   }
+   pons_fuse_prog_cache_finish(dev, &ext->progs);
+   for (unsigned i = 0; i < ext->nfused; i++) {
+      if (ext->fused[i].sh)
+         vk_pipeline_cache_object_unref(&dev->vk, &ext->fused[i].sh->base);
+   }
+   ralloc_free(ext->nir_b);
+   ralloc_free(ext->nir);
+   free(ext);
+}
+
+void *
+pons_c2_detach(struct tu_shader *s)
+{
+   if (!s)
+      return NULL;
+   return __atomic_exchange_n(&s->pons_c2, (void *) NULL, __ATOMIC_ACQ_REL);
+}
+
+void
+pons_c2_attach(struct tu_device *dev, struct tu_shader *s, void *ext)
+{
+   if (!ext)
+      return;
+   void *expected = NULL;
+   if (!s || !__atomic_compare_exchange_n(&s->pons_c2, &expected, ext, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      pons_c2_ext_free(dev, ext);
+}
+
+/* draw-time facts about a C2 FS: kind (0 none), id, sets read, layout */
+int
+pons_c2_fs_info(const struct tu_shader *fs, uint64_t *id, uint32_t *set_mask,
+                bool *indep)
+{
+   const struct pons_c2_fs_ext *ext = fs ?
+      (const struct pons_c2_fs_ext *) __atomic_load_n(&fs->pons_c2, __ATOMIC_ACQUIRE) :
+      NULL;
+   if (!ext)
+      return 0;
+   *id = ext->id;
+   *set_mask = ext->set_mask;
+   *indep = ext->lay_holes != 0;
+   return ext->kind;
+}
+
+static struct ir3_shader_options
+pons_c2_ir3_options(const struct pons_c2_fs_ext *e, struct ir3_shader_nir_options &no)
+{
+   const struct ir3_shader_options options = {
+      .api_wavesize = e->key.api_wavesize,
+      .real_wavesize = e->key.real_wavesize,
+      .push_consts_type = e->const_state.push_consts.type,
+      .push_consts_base = e->const_state.push_consts.lo_dwords,
+      .push_consts_dwords = e->const_state.push_consts.dwords,
+      .const_allocs = e->const_allocs,
+      .nir_options = no,
+   };
+   return options;
+}
+
+/* s_c2.mtx held.  The producer NIR as its own compile has it right before
+ * the variant is compiled: ir3_finalize_nir (+ the SSBO descriptor lowering
+ * the tail runs) and ir3_nir_post_finalize, same compiler, same options. */
+static const nir_shader *
+pons_c2_stage_b_locked(struct pons_c2_fs_ext *e, const char **why)
+{
+   if (e->nir_b)
+      return e->nir_b;
+   if (e->nir_b_why[0]) {
+      *why = e->nir_b_why;
+      return NULL;
+   }
+   struct tu_device *dev = e->dev;
+   if (dev->physical_device->compiler_options.enable_ssbo_emulation) {
+      snprintf(e->nir_b_why, sizeof(e->nir_b_why), "SSBO emulation is on");
+      *why = e->nir_b_why;
+      return NULL;
+   }
+   nir_shader *n = nir_shader_clone(NULL, e->nir);
+   struct ir3_shader_nir_options no = e->nir_options;
+   ir3_finalize_nir(dev->compiler, &no, n);
+   NIR_PASS(_, n, tu_nir_lower_ssbo_descriptor, dev);
+   const struct ir3_shader_options options = pons_c2_ir3_options(e, no);
+   struct ir3_shader *sh = ir3_shader_from_nir(dev->compiler, n, &options);
+   ir3_nir_post_finalize(sh);
+   e->nir_b = nir_shader_clone(NULL, sh->nir);
+   ir3_shader_destroy(sh);   /* frees n */
+   return e->nir_b;
+}
+
+struct pons_c2_hook_ctx {
+   const nir_shader *prod_b;
+   uint32_t slots;                        /* PONS v127c: producer set -> slot */
+   unsigned tex_set, tex_desc, rb;
+   bool probe;
+   /* PONS v130 C2b: MB#2 stage B (NULL: C2 only) */
+   const nir_shader *mb_b;
+   uint32_t mb_slots;
+   unsigned mb_set, mb_desc;
+   bool mb_probe;
+   char why[400];
+};
+
+/* pons_tu_shader_create_tail hook: consumer post_finalize on its own, then
+ * the stage-B splice; create_variant then skips post_finalize. */
+static bool
+pons_c2_tail_hook(struct ir3_shader *ir3, void *data)
+{
+   struct pons_c2_hook_ctx *c = (struct pons_c2_hook_ctx *) data;
+   ir3_nir_post_finalize(ir3);
+   ir3->nir_finalized = true;
+   if (!pons_c2_splice(ir3->nir, c->prod_b, c->slots, c->tex_set, c->tex_desc,
+                       c->rb, c->probe, c->why, sizeof(c->why)))
+      return false;
+   if (!c->mb_b)
+      return true;
+   /* PONS v130 C2b: then MB#2 into the C2-spliced consumer */
+   size_t l = strlen(c->why);
+   if (l + 8 < sizeof(c->why)) {
+      memcpy(c->why + l, " | C2b ", 8);
+      l += 7;
+   } else {
+      l = 0;
+   }
+   return pons_c2b_splice(ir3->nir, c->mb_b, c->mb_slots, c->mb_set, c->mb_desc, c->rb,
+                          c->mb_probe, c->why + l, sizeof(c->why) - l);
+}
+
+/* s_c2.mtx held.  Fused (or G2 probe) consumer for (producer, set, desc,
+ * producer set -> bindless slot map). */
+static struct tu_shader *
+pons_c2_build_locked(struct pons_c2_fs_ext *ext, uint64_t prod_id, unsigned tex_set,
+                     unsigned tex_desc, uint32_t slots, bool probe,
+                     uint64_t mb_id, unsigned mb_set, unsigned mb_desc, uint32_t mb_slots,
+                     bool mb_probe, const char **why_out)
+{
+   /* PONS v130 C2b: mb_id != 0: + MB#2 */
+   const char *lbl = mb_id ? (mb_probe ? "MB probe" : "fused+MB") : probe ? "probe" : "fused";
+   *why_out = NULL;
+   /* PONS v127c: an injective map of at least one set onto slots < MAX_SETS */
+   const uint32_t smask = pons_c2_slot_mask(slots);
+   unsigned nmapped = 0;
+   for (unsigned s = 0; s < 8; s++)
+      nmapped += pons_c2_slot(slots, s) != PONS_C2_NO_SLOT ? 1 : 0;
+   if (tex_set >= MAX_SETS || tex_desc > 0xffff || !smask || (smask >> MAX_SETS) ||
+       util_bitcount(smask) != nmapped) {
+      *why_out = "bad fused variant key";
+      return NULL;
+   }
+   if (mb_id) {   /* PONS v130 C2b: MB slots injective, disjoint from the bloom ones */
+      const uint32_t mmask = pons_c2_slot_mask(mb_slots);
+      unsigned nm = 0;
+      for (unsigned s = 0; s < 8; s++)
+         nm += pons_c2_slot(mb_slots, s) != PONS_C2_NO_SLOT ? 1 : 0;
+      if (mb_set >= MAX_SETS || mb_desc > 0xffff || !mmask || (mmask >> MAX_SETS) ||
+          util_bitcount(mmask) != nm || (mmask & smask) || (probe && mb_probe)) {
+         *why_out = "bad fused+MB variant key";
+         return NULL;
+      }
+   } else {
+      mb_slots = 0;
+      mb_set = mb_desc = 0;
+      mb_probe = false;
+   }
+   for (unsigned i = 0; i < ext->nfused; i++) {
+      struct pons_c2_fused_entry *f = &ext->fused[i];
+      if (f->prod_id == prod_id && f->set == tex_set && f->desc == tex_desc &&
+          f->slots == slots && f->probe == (probe ? 1 : 0) &&
+          f->mb_id == mb_id && f->mb_slots == mb_slots && f->mb_set == mb_set &&
+          f->mb_desc == mb_desc && f->mb_probe == (mb_probe ? 1 : 0)) {   /* PONS v130 C2b */
+         if (!f->sh)
+            *why_out = f->why;
+         return f->sh;
+      }
+   }
+   struct pons_c2_fs_ext *prod = NULL;
+   for (struct pons_c2_fs_ext *e : s_c2.exts) {
+      if (e->id == prod_id && e->kind == 1)
+         prod = e;
+   }
+   if (!prod) {
+      *why_out = "producer capture is gone";
+      return NULL;
+   }
+   if (ext->nfused >= ARRAY_SIZE(ext->fused)) {
+      *why_out = "fused variant cache full";
+      return NULL;
+   }
+   struct pons_c2_fused_entry *e = &ext->fused[ext->nfused++];
+   memset(e, 0, sizeof(*e));
+   e->prod_id = prod_id;
+   e->slots = slots;
+   e->set = (uint8_t) tex_set;
+   e->desc = (uint16_t) tex_desc;
+   e->probe = probe ? 1 : 0;
+   e->mb_id = mb_id;   /* PONS v130 C2b */
+   e->mb_slots = mb_slots;
+   e->mb_set = (uint8_t) mb_set;
+   e->mb_desc = (uint16_t) mb_desc;
+   e->mb_probe = mb_probe ? 1 : 0;
+   const char *bwhy = NULL;
+   const nir_shader *pb = pons_c2_stage_b_locked(prod, &bwhy);
+   if (!pb) {
+      snprintf(e->why, sizeof(e->why), "producer stage B: %s", bwhy ? bwhy : "?");
+      *why_out = e->why;
+      return NULL;
+   }
+   const nir_shader *mbb = NULL;   /* PONS v130 C2b */
+   if (mb_id) {
+      struct pons_c2_fs_ext *mb = NULL;
+      for (struct pons_c2_fs_ext *x : s_c2.exts) {
+         if (x->id == mb_id && x->kind == 3)
+            mb = x;
+      }
+      if (!mb) {
+         snprintf(e->why, sizeof(e->why), "MB producer capture is gone");
+         *why_out = e->why;
+         return NULL;
+      }
+      mbb = pons_c2_stage_b_locked(mb, &bwhy);
+      if (!mbb) {
+         snprintf(e->why, sizeof(e->why), "MB producer stage B: %s", bwhy ? bwhy : "?");
+         *why_out = e->why;
+         return NULL;
+      }
+   }
+   struct tu_device *dev = ext->dev;
+   struct pons_c2_hook_ctx hc = {};
+   hc.prod_b = pb;
+   hc.slots = slots;
+   hc.tex_set = tex_set;
+   hc.tex_desc = tex_desc;
+   hc.rb = pons_c2_rb();
+   hc.probe = probe;
+   hc.mb_b = mbb;   /* PONS v130 C2b */
+   hc.mb_slots = mb_slots;
+   hc.mb_set = mb_set;
+   hc.mb_desc = mb_desc;
+   hc.mb_probe = mb_probe;
+   static const char obj_key[] = "pons-v127-c2-fused-fs";
+   struct tu_shader *sh = tu_shader_init(dev, obj_key, sizeof(obj_key));
+   if (!sh) {
+      snprintf(e->why, sizeof(e->why), "out of memory");
+      *why_out = e->why;
+      return NULL;
+   }
+   sh->const_state = ext->const_state;
+   memcpy(sh->dynamic_descriptor_sizes, ext->dynamic_descriptor_sizes,
+          sizeof(sh->dynamic_descriptor_sizes));
+   sh->active_desc_sets = ext->active_desc_sets | (uint8_t) pons_c2_slot_mask(slots) |
+                          (uint8_t) (mb_id ? pons_c2_slot_mask(mb_slots) : 0);   /* v130 C2b */
+   sh->per_layer_viewport = ext->per_layer_viewport;
+   memcpy(&sh->fs, ext->fs_snap, sizeof(sh->fs));
+   struct ir3_shader_nir_options no = ext->nir_options;
+   struct ir3_const_allocations ca = ext->const_allocs;
+   nir_shader *n = nir_shader_clone(NULL, ext->nir);
+   char sm[96];
+   pons_c2_slots_str(slots, sm, sizeof(sm));
+   int64_t t0 = os_time_get_nano();
+   /* n is consumed; on failure sh is freed by the tail */
+   VkResult r = pons_tu_shader_create_tail(dev, sh, n, &ext->key, &ext->ir3_key,
+                                           no, ca, false, pons_c2_tail_hook, &hc);
+   if (r != VK_SUCCESS) {
+      snprintf(e->why, sizeof(e->why), "%s", hc.why[0] ? hc.why : "ir3 compile/upload failed");
+      fprintf(stderr, "[TU_FUSE_BLOOM] %s consumer #%llu (prod #%llu, set %u, desc %u, "
+              "slots %s) NOT built: %s\n", lbl,
+              (unsigned long long) ext->id, (unsigned long long) prod_id, tex_set, tex_desc,
+              sm, e->why);
+      *why_out = e->why;
+      return NULL;
+   }
+   const struct ir3_info *in = &sh->variant->info;
+   fprintf(stderr, "[TU_FUSE_BLOOM] %s consumer #%llu (prod #%llu, layout %s nsets=%u) built "
+           "in %.1f ms (%s): instrs=%u pre=%u nops=%u constlen=%u max_reg=%d max_hreg=%d "
+           "waves=%d stp=%u safe_const=%d\n", lbl,
+           (unsigned long long) ext->id, (unsigned long long) prod_id,
+           ext->lay_holes ? "independent" : "merged", (unsigned) ext->lay_nsets,
+           (os_time_get_nano() - t0) / 1e6, hc.why, in->instrs_count,
+           in->preamble_instrs_count, in->nops_count, in->constlen, (int) in->max_reg,
+           (int) in->max_half_reg, (int) in->max_waves, in->stp_count,
+           sh->safe_const_variant ? 1 : 0);
+   e->sh = sh;
+   return sh;
+}
+
+const struct tu_program_state *
+pons_c2_fused_program(struct tu_device *dev, struct tu_shader *fs, uint64_t prod_id,
+                      unsigned tex_set, unsigned tex_desc, uint32_t slots, bool probe,
+                      struct tu_shader *const *bound, struct tu_shader **fused_out,
+                      const char **why)
+{
+   struct pons_c2_fs_ext *ext =
+      (struct pons_c2_fs_ext *) __atomic_load_n(&fs->pons_c2, __ATOMIC_ACQUIRE);
+   *fused_out = NULL;
+   if (!ext || ext->kind != 2) {
+      *why = "consumer FS has no C2 data";
+      return NULL;
+   }
+   std::lock_guard<std::mutex> g(s_c2.mtx);
+   const char *bwhy = NULL;
+   struct tu_shader *fused = pons_c2_build_locked(ext, prod_id, tex_set, tex_desc, slots,
+                                                  probe, 0, 0, 0, 0, false, &bwhy);
+   if (!fused) {
+      *why = (bwhy && bwhy[0]) ? bwhy : "fused FS variant not built";
+      return NULL;
+   }
+   const struct tu_program_state *p =
+      pons_fuse_prog_lookup(dev, &ext->progs, fused, bound, why);
+   if (p)
+      *fused_out = fused;
+   return p;
+}
+/* PONS v130 C2b: C2's fused consumer + MB#2 (same capture, cache, program
+ * lookup; the variant key carries the MB producer, its RT read and slots) */
+const struct tu_program_state *
+pons_c2b_fused_program(struct tu_device *dev, struct tu_shader *fs, uint64_t prod_id,
+                       unsigned tex_set, unsigned tex_desc, uint32_t slots,
+                       uint64_t mb_id, unsigned mb_set, unsigned mb_desc, uint32_t mb_slots,
+                       bool mb_probe, struct tu_shader *const *bound,
+                       struct tu_shader **fused_out, const char **why)
+{
+   struct pons_c2_fs_ext *ext =
+      (struct pons_c2_fs_ext *) __atomic_load_n(&fs->pons_c2, __ATOMIC_ACQUIRE);
+   *fused_out = NULL;
+   if (!ext || ext->kind != 2) {
+      *why = "consumer FS has no C2 data";
+      return NULL;
+   }
+   if (!mb_id) {
+      *why = "no MB producer";
+      return NULL;
+   }
+   std::lock_guard<std::mutex> g(s_c2.mtx);
+   const char *bwhy = NULL;
+   struct tu_shader *fused = pons_c2_build_locked(ext, prod_id, tex_set, tex_desc, slots, false,
+                                                  mb_id, mb_set, mb_desc, mb_slots, mb_probe,
+                                                  &bwhy);
+   if (!fused) {
+      *why = (bwhy && bwhy[0]) ? bwhy : "fused+MB FS variant not built";
+      return NULL;
+   }
+   const struct tu_program_state *p =
+      pons_fuse_prog_lookup(dev, &ext->progs, fused, bound, why);
+   if (p)
+      *fused_out = fused;
+   return p;
+}
+/* ==== end PONS v127 C2 (shader side) ===================================== */
+
+/* PONS v122 C1: the back half of tu_shader_create() (ir3_finalize_nir ..
+ * tu_upload_shader), moved verbatim into its own function so that the fused
+ * tonemap FS can be compiled from a captured post-lowering NIR.  On failure the
+ * shader is freed exactly like before. */
+static VkResult
+pons_tu_shader_create_tail(struct tu_device *dev,
+                           struct tu_shader *shader,
+                           nir_shader *nir,
+                           const struct tu_shader_key *key,
+                           const struct ir3_shader_key *ir3_key,
+                           struct ir3_shader_nir_options &nir_options,
+                           struct ir3_const_allocations &const_allocs,
+                           bool executable_info,
+                           pons_tail_hook_fn pons_hook,
+                           void *pons_hook_data)
+{
    ir3_finalize_nir(dev->compiler, &nir_options, nir);
 
    /* This has to happen after finalizing, so that we know the final bitsize
@@ -3760,8 +6127,101 @@ tu_shader_create(struct tu_device *dev,
    struct ir3_shader *ir3_shader =
       ir3_shader_from_nir(dev->compiler, nir, &options);
 
+   if (pons_hook && !pons_hook(ir3_shader, pons_hook_data)) {   /* PONS v127 C2 */
+      ir3_shader_destroy(ir3_shader);
+      vk_free(&dev->vk.alloc, shader);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   bool pons_want_disasm = executable_info;
+   const char *pons_dump_cs = getenv("TU_DUMP_CS_SHA1");
+   const char *pons_dump_any = getenv("TU_DUMP_ANY_SHA1");
+   if (pons_dump_cs && pons_dump_cs[0] && nir->info.stage == MESA_SHADER_COMPUTE)
+      pons_want_disasm = true;
+   auto pons_csv_match = [](const char *csv, const char *blake3, const char *name) -> bool {
+      if (!csv || !csv[0])
+         return false;
+      if (strcmp(csv, "all") == 0)
+         return true;
+      const char *p = csv;
+      while (*p) {
+         const char *comma = strchr(p, ',');
+         size_t len = comma ? (size_t)(comma - p) : strlen(p);
+         if (len > 0 && len < 128) {
+            char tok[128];
+            memcpy(tok, p, len);
+            tok[len] = '\0';
+            if ((blake3 && strncmp(blake3, tok, len) == 0) ||
+                (name && strstr(name, tok) != NULL))
+               return true;
+         }
+         if (!comma)
+            break;
+         p = comma + 1;
+      }
+      return false;
+   };
+   if (pons_csv_match(pons_dump_any, NULL, nir->info.name))
+      pons_want_disasm = true;
+
    shader->variant =
-      ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+      ir3_shader_create_variant(ir3_shader, ir3_key, pons_want_disasm);
+   bool pons_match_cs = (pons_dump_cs && pons_dump_cs[0] && shader->variant &&
+       shader->variant->type == MESA_SHADER_COMPUTE &&
+       pons_csv_match(pons_dump_cs, shader->variant->blake3_str, nir->info.name));
+   bool pons_match_any = (shader->variant &&
+       pons_csv_match(pons_dump_any, shader->variant->blake3_str, nir->info.name));
+   if (pons_match_cs || pons_match_any) {
+      const struct ir3_shader_variant *dv = shader->variant;
+      const struct ir3_info *din = &dv->info;
+      FILE *df = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/cs_dump.txt", "a");
+      if (df) {
+         fprintf(df, "================ CS blake3=%s ================\n", dv->blake3_str);
+         fprintf(df, "local_size=%ux%ux%u shared_size=%u pvtmem=%u constlen=%u max_reg=%d max_hreg=%d waves=%d dbl_ts=%d early_pre=%d\n",
+                 dv->local_size[0], dv->local_size[1], dv->local_size[2],
+                 dv->shared_size, dv->pvtmem_size, din->constlen,
+                 (int)din->max_reg, (int)din->max_half_reg, (int)din->max_waves,
+                 din->double_threadsize ? 1 : 0, din->early_preamble ? 1 : 0);
+         fprintf(df, "instrs=%u pre=%u nops=%u mov=%u stp=%u ldp=%u ss=%u sy=%u sstall=%u systall=%u\n",
+                 din->instrs_count, din->preamble_instrs_count, din->nops_count,
+                 din->mov_count, din->stp_count, din->ldp_count,
+                 din->ss, din->sy, din->sstall, din->systall);
+         if (dv->disasm_info.nir)
+            fprintf(df, "--- NIR ---\n%s\n", dv->disasm_info.nir);
+         if (dv->disasm_info.disasm)
+            fprintf(df, "--- IR3 DISASM ---\n%s\n", dv->disasm_info.disasm);
+         fclose(df);
+      }
+   }
+   {
+      static int s_audit = -1;
+      static FILE *s_af = NULL;
+      if (s_audit < 0) {
+         const char *v = getenv("TU_IR3_AUDIT");
+         s_audit = (v && v[0] == '1') ? 1 : 0;
+         if (s_audit) {
+            const char *ap = getenv("TU_IR3_AUDIT_PATH");
+            s_af = fopen(ap ? ap : "/data/user/0/io.github.pons/cache/amphora-tmp/ir3_audit.tsv", "w");
+            if (s_af) {
+               fprintf(s_af, "stage\tinstrs\tpreamble\tnops\tmov\tstp\tldp\tmax_reg\tmax_hreg\tconstlen\twaves\tss\tsy\tsstall\tsystall\tpvtmem\tearly_pre\tprefetch\tsafe_const\traw_fp\traw_sp\tname\tblake3\n");
+               fflush(s_af);
+            }
+         }
+      }
+      if (s_audit && s_af && shader->variant) {
+         const struct ir3_shader_variant *v = shader->variant;
+         const struct ir3_info *in = &v->info;
+         fprintf(s_af, "%d\t%u\t%u\t%u\t%u\t%u\t%u\t%d\t%d\t%u\t%d\t%u\t%u\t%u\t%u\t%u\t%d\t%u\t%d\t%u\t%u\t%s\t%.12s\n",
+                 (int)v->type, in->instrs_count, in->preamble_instrs_count,
+                 in->nops_count, in->mov_count, in->stp_count, in->ldp_count,
+                 (int)in->max_reg, (int)in->max_half_reg, in->constlen,
+                 (int)in->max_waves, in->ss, in->sy, in->sstall, in->systall,
+                 v->pvtmem_size, in->early_preamble ? 1 : 0,
+                 v->num_sampler_prefetch, ir3_exceeds_safe_constlen(v) ? 1 : 0,
+                 (unsigned)v->raw_full_pressure, (unsigned)v->raw_shared_pressure,
+                 nir->info.name ? nir->info.name : "?", v->blake3_str);
+      }
+   }
 
    if (ir3_exceeds_safe_constlen(shader->variant)) {
       struct ir3_shader_key safe_constlen_key = *ir3_key;
@@ -3843,6 +6303,131 @@ tu_shader_create(struct tu_device *dev,
       vk_free(&dev->vk.alloc, shader);
       return result;
    }
+
+   return VK_SUCCESS;
+}
+
+VkResult
+tu_shader_create(struct tu_device *dev,
+                 struct tu_shader **shader_out,
+                 nir_shader *nir,
+                 const struct tu_shader_key *key,
+                 const struct tu_shader_info *info,
+                 const struct ir3_shader_key *ir3_key,
+                 const void *key_data,
+                 size_t key_size,
+                 struct tu_pipeline_layout *layout,
+                 bool executable_info)
+{
+   struct tu_shader *shader = tu_shader_init(dev, key_data, key_size);
+
+   if (!shader)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   shader->per_layer_viewport = info->per_layer_viewport;
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       key->fdm_per_layer) {
+      shader->fs.max_fdm_layers = key->max_fdm_layers;
+   }
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       key->read_only_input_attachments)
+      shader->fs.read_only_input_attachments = true;
+
+   for (unsigned i = 0; i < layout->num_sets; i++) {
+      if (layout->set[i].layout) {
+         shader->dynamic_descriptor_sizes[i] =
+            layout->set[i].layout->dynamic_offset_size;
+      } else {
+         shader->dynamic_descriptor_sizes[i] = -1;
+      }
+   }
+
+   struct ir3_const_allocations const_allocs = {};
+   NIR_PASS(_, nir, tu_lower_io, dev, shader, ir3_key, layout,
+            key->read_only_input_attachments, key->dynamic_renderpass,
+            &const_allocs);
+
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   struct ir3_shader_nir_options nir_options;
+   init_ir3_nir_options(&nir_options, key);
+
+   {
+      const char *dump_dir = getenv("TU_DUMP_NIR_DIR");
+      /* PONS v121 G0: TU_DUMP_MISSING name match ignores the size threshold. */
+      const bool pons_g0_hit =
+         (nir->info.stage == MESA_SHADER_FRAGMENT ||
+          nir->info.stage == MESA_SHADER_COMPUTE) &&
+         pons_g0_match(nir->info.name);
+      if (pons_g0_hit && !(dump_dir && dump_dir[0]))
+         dump_dir = pons_g0_default_dir();
+      if (dump_dir && dump_dir[0]) {
+         nir_function_impl *ep = nir_shader_get_entrypoint(nir);
+         unsigned ssa_n = ep ? ep->ssa_alloc : 0;
+         bool want = pons_g0_hit ||
+                     (nir->info.stage == MESA_SHADER_FRAGMENT && ssa_n >= 600) ||
+                     (nir->info.stage == MESA_SHADER_COMPUTE && ssa_n >= 100) ||
+                     (nir->info.stage == MESA_SHADER_VERTEX && ssa_n >= 80);
+         if (want) {
+            static uint32_t s_nir_seq = 0;
+            uint32_t seq = __sync_fetch_and_add(&s_nir_seq, 1);
+            struct ir3_shader_options dump_opts = {
+               .api_wavesize = key->api_wavesize,
+               .real_wavesize = key->real_wavesize,
+               .push_consts_type = shader->const_state.push_consts.type,
+               .push_consts_base = shader->const_state.push_consts.lo_dwords,
+               .push_consts_dwords = shader->const_state.push_consts.dwords,
+               .const_allocs = const_allocs,
+               .nir_options = nir_options,
+            };
+            struct blob b;
+            blob_init(&b);
+            nir_serialize(&b, nir, false);
+            char path[512];
+            const char *sname = nir->info.name ? nir->info.name : "unnamed";
+            char safe[64];
+            unsigned j = 0;
+            for (unsigned i = 0; sname[i] && j < 40; i++) {
+               char c = sname[i];
+               safe[j++] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') ? c : '_';
+            }
+            safe[j] = '\0';
+            snprintf(path, sizeof(path), "%s/%04u_%s.pnir", dump_dir, seq, safe);
+            if (pons_g0_hit)
+               fprintf(stderr, "[TU_DUMP_MISSING] %s ssa=%u -> %s\n", sname, ssa_n, path);
+            FILE *f = fopen(path, "wb");
+            if (f) {
+               uint32_t magic = 0x504E4952u; /* PNIR */
+               uint32_t nir_sz = (uint32_t)b.size;
+               fwrite(&magic, 4, 1, f);
+               fwrite(&dump_opts, sizeof(dump_opts), 1, f);
+               fwrite(ir3_key, sizeof(*ir3_key), 1, f);
+               fwrite(&nir_sz, 4, 1, f);
+               fwrite(b.data, 1, b.size, f);
+               fclose(f);
+            }
+            blob_finish(&b);
+         }
+      }
+   }
+
+   /* PONS v122 C1: keep the post-lowering NIR of the CAS CS / tonemap FS. */
+   if (__builtin_expect(pons_c1_mode() != 0, 0))
+      pons_c1_capture(dev, shader, nir, key, ir3_key, &nir_options, &const_allocs,
+                      layout);
+   /* PONS v127 C2: same for the bloom upsample / bloom composite FS. */
+   if (__builtin_expect(pons_c2_mode() != 0, 0))
+      pons_c2_capture(dev, shader, nir, key, ir3_key, &nir_options, &const_allocs,
+                      layout);
+
+   VkResult result = pons_tu_shader_create_tail(dev, shader, nir, key, ir3_key,
+                                                nir_options, const_allocs,
+                                                executable_info);
+   if (result != VK_SUCCESS)
+      return result;
 
    *shader_out = shader;
    return VK_SUCCESS;
@@ -3987,7 +6572,52 @@ tu_compile_shaders(struct tu_device *device,
       stage_feedbacks[stage].duration += os_time_get_nano() - stage_start;
    }
 
+   {
+   /* Pons Patch M5: For monolithic depth-only pipelines (e.g. shadow cascades / Z-prepass)
+    * where no FS is provided, tu_pipeline later binds device->empty_fs which reads 0 varyings.
+    * Link against a temporary empty FS NIR shader so nir_opt_varyings_bulk + ir3_optimize_loop
+    * eliminates dead normal/tangent/UV/color varyings and feeding ALU (e.g. skinning normals),
+    * while preserving Position/ClipDist/Layer/Viewport and any XFB outputs. */
+   nir_shader *pons_dummy_fs = NULL;
+   static int s_strip_depth_vs = -1;
+   if (s_strip_depth_vs < 0) {
+      const char *e = getenv("TU_STRIP_DEPTH_ONLY_VS");
+      s_strip_depth_vs = (e && e[0] == '1') ? 1 : 0;
+   }
+   uint64_t pre_out_mask = 0;
+   nir_shader *pre_last_geom = NULL;
+   if (s_strip_depth_vs && !nir[MESA_SHADER_FRAGMENT] &&
+       !(pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
+       !(pipeline_flags & VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT)) {
+      if (nir[MESA_SHADER_GEOMETRY]) pre_last_geom = nir[MESA_SHADER_GEOMETRY];
+      else if (nir[MESA_SHADER_TESS_EVAL]) pre_last_geom = nir[MESA_SHADER_TESS_EVAL];
+      else if (nir[MESA_SHADER_VERTEX]) pre_last_geom = nir[MESA_SHADER_VERTEX];
+      if (pre_last_geom && !pre_last_geom->xfb_info) {
+         pre_out_mask = pre_last_geom->info.outputs_written;
+         nir_builder fs_b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, ir3_get_compiler_options(device->compiler), "pons_empty_link_fs");
+         pons_dummy_fs = fs_b.shader;
+         nir[MESA_SHADER_FRAGMENT] = pons_dummy_fs;
+      }
+   }
    tu_link_shaders(device, nir, MESA_SHADER_STAGES);
+   if (pons_dummy_fs) {
+      nir[MESA_SHADER_FRAGMENT] = NULL;
+      ralloc_free(pons_dummy_fs);
+      uint64_t post_out_mask = pre_last_geom->info.outputs_written;
+      if (pre_out_mask != post_out_mask) {
+         static uint32_t stripped_pipes = 0;
+         uint32_t cnt = __sync_add_and_fetch(&stripped_pipes, 1);
+         if (cnt <= 16 || (cnt % 32) == 0) {
+            fprintf(stderr, "[TU_STRIP_DEPTH_VS #%u] stage=%d outputs 0x%llx -> 0x%llx (freed %d slots)\n",
+                    cnt, (int)pre_last_geom->info.stage,
+                    (unsigned long long)pre_out_mask, (unsigned long long)post_out_mask,
+                    __builtin_popcountll(pre_out_mask) - __builtin_popcountll(post_out_mask));
+            fflush(stderr);
+         }
+      }
+   }
+   }
 
    if (nir_out) {
       for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
@@ -4260,6 +6890,10 @@ void
 tu_shader_destroy(struct tu_device *dev,
                   struct tu_shader *shader)
 {
+   if (shader->pons_c1)   /* PONS v122 C1 */
+      pons_c1_ext_free(dev, shader->pons_c1);
+   if (shader->pons_c2)   /* PONS v127 C2 */
+      pons_c2_ext_free(dev, shader->pons_c2);
    tu_cs_finish(&shader->cs);
    TU_RMV(resource_destroy, dev, &shader->bo);
 

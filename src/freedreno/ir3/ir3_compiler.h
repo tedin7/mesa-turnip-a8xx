@@ -386,6 +386,10 @@ ir3_shader_debug_as_string(void);
 void ir3_shader_bisect_init(void);
 bool ir3_shader_bisect_need_shader_key(void);
 void ir3_shader_bisect_dump_id(struct ir3_shader_variant *v);
+extern __thread int pons_occ_rescue_pass;
+/* PONS v123: alternative-compile state for TU_V123_OPT & 1 (see create_variant). */
+extern __thread int pons_v123_alt_pass;
+extern __thread int pons_v123_alt_cands;
 bool ir3_shader_bisect_select(struct ir3_shader_variant *v);
 bool ir3_shader_bisect_disasm_select(struct ir3_shader_variant *v);
 

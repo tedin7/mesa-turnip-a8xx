@@ -176,6 +176,16 @@ struct tu_knl {
                             struct vk_sync_wait *waits, uint32_t wait_count,
                             struct vk_sync_signal *signals, uint32_t signal_count,
                             struct tu_u_trace_submission_data *u_trace_submission_data);
+   VkResult (*lpac_submit)(struct tu_queue *queue,
+                           const struct tu_cs_entry *entries,
+                           unsigned num_entries,
+                           bool wait_gfx, uint32_t wait_gfx_ts,
+                           uint32_t *out_lpac_ts);
+   VkResult (*gfx_submit_with_lpac_wait)(struct tu_queue *queue, void *_submit,
+                                         struct vk_sync_wait *waits, uint32_t wait_count,
+                                         struct vk_sync_signal *signals, uint32_t signal_count,
+                                         struct tu_u_trace_submission_data *u_trace_submission_data,
+                                         bool wait_lpac, uint32_t wait_lpac_ts);
    VkResult (*queue_wait_fence)(struct tu_queue *queue, uint32_t fence,
                                 uint64_t timeout_ns);
    VkResult (*sparse_vma_init)(struct tu_device *dev,

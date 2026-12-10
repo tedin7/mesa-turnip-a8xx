@@ -566,6 +566,24 @@ is_unique_use(nir_src *src)
    return true;
 }
 
+static inline bool
+pons_use_scalar_alu(struct ir3_context *ctx)
+{
+   if (!ctx->compiler->info->props.has_scalar_alu)
+      return false;
+   if (!ctx->in_preamble && ctx->s->info.stage == MESA_SHADER_COMPUTE &&
+       (ctx->s->info.shared_size >= 16384 || ctx->s->info.shared_size == 10240u)) {
+      static int s_no_salu = -1;
+      if (s_no_salu < 0) {
+         const char *v = getenv("TU_CS_OPT");
+         s_no_salu = (v && (atoi(v) & 64)) ? 1 : 0;
+      }
+      if (s_no_salu)
+         return false;
+   }
+   return true;
+}
+
 static void
 emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
 {
@@ -581,7 +599,7 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
    assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
 
    bool use_shared = !alu->def.divergent &&
-      ctx->compiler->info->props.has_scalar_alu &&
+      pons_use_scalar_alu(ctx) &&
       /* it probably isn't worth emulating these with scalar-only ops */
       alu->op != nir_op_udot_4x8_uadd &&
       alu->op != nir_op_udot_4x8_uadd_sat &&
@@ -1194,7 +1212,7 @@ emit_intrinsic_load_ubo_ldc(struct ir3_context *ctx, nir_intrinsic_instr *intr,
    assert(nir_intrinsic_base(intr) == 0);
 
    unsigned ncomp = intr->num_components;
-   bool use_shared = !intr->def.divergent && ctx->compiler->info->props.has_scalar_alu;
+   bool use_shared = !intr->def.divergent && pons_use_scalar_alu(ctx);
    struct ir3_instruction *offset =
       ir3_get_src_shared(ctx, &intr->src[1], use_shared)[0];
    struct ir3_instruction *idx =
@@ -2085,7 +2103,18 @@ emit_intrinsic_barrier(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 
    assert(!(modes & nir_var_shader_out));
 
-   if ((modes & (nir_var_mem_shared | nir_var_mem_ssbo | nir_var_mem_global |
+   static int s_cs_shared_fence = -1;
+   if (s_cs_shared_fence < 0) {
+      const char *fv = getenv("TU_CS_SHARED_FENCE");
+      s_cs_shared_fence = (fv && fv[0] == '0') ? 0 : 1;
+   }
+   bool skip_shared_fence =
+      !s_cs_shared_fence &&
+      ctx->so->type == MESA_SHADER_COMPUTE &&
+      modes == nir_var_mem_shared &&
+      exec_scope >= SCOPE_WORKGROUP;
+   if (!skip_shared_fence &&
+       (modes & (nir_var_mem_shared | nir_var_mem_ssbo | nir_var_mem_global |
                  nir_var_image)) && semantics) {
       barrier = ir3_FENCE(b);
       barrier->cat7.r = true;
@@ -2683,7 +2712,7 @@ emit_intrinsic_convert_alu_types(struct ir3_context *ctx,
    struct ir3_builder *b = &ctx->build;
    unsigned dest_components = nir_intrinsic_dest_components(conv);
    bool use_shared = !conv->def.divergent &&
-      ctx->compiler->info->props.has_scalar_alu;
+      pons_use_scalar_alu(ctx);
    struct ir3_instruction *const *input_src =
       ir3_get_src_shared(ctx, &conv->src[0], use_shared);
 
@@ -2809,7 +2838,7 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
          }
          create_rpt = true;
       } else {
-         src = ctx->compiler->info->props.has_scalar_alu ?
+         src = pons_use_scalar_alu(ctx) ?
             ir3_get_src_maybe_shared(ctx, &intr->src[0]) :
             ir3_get_src(ctx, &intr->src[0]);
          for (int i = 0; i < dest_components; i++) {
@@ -2821,7 +2850,7 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
              * registers, manually make it shared. Optimizations can undo this if
              * the user can't use shared regs.
              */
-            if (ctx->compiler->info->props.has_scalar_alu && !intr->def.divergent)
+            if (pons_use_scalar_alu(ctx) && !intr->def.divergent)
                dst[i]->dsts[0]->flags |= IR3_REG_SHARED;
          }
       }
@@ -3279,6 +3308,7 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       dst[0] = ir3_ELECT_MACRO(b);
       break;
    case nir_intrinsic_preamble_start_ir3:
+      ctx->in_preamble = true;
       dst[0] = ir3_SHPS_MACRO(b);
       break;
 
@@ -3443,6 +3473,7 @@ emit_intrinsic(struct ir3_context *ctx, nir_intrinsic_instr *intr)
       break;
 
    case nir_intrinsic_preamble_end_ir3: {
+      ctx->in_preamble = false;
       ir3_SHPE(b);
       break;
    }
@@ -4310,7 +4341,7 @@ emit_phi(struct ir3_context *ctx, nir_phi_instr *nphi)
       phi->phi.nphi = nphi;
       phi->phi.comp = i;
 
-      if (ctx->compiler->info->props.has_scalar_alu && !nphi->def.divergent)
+      if (pons_use_scalar_alu(ctx) && !nphi->def.divergent)
          phi->dsts[0]->flags |= IR3_REG_SHARED;
 
       dst[i] = phi;
@@ -4614,18 +4645,31 @@ fold_conditional_branch(struct ir3_context *ctx, struct nir_src *nir_cond)
    return branch;
 }
 
+static int
+pons_pred_mode(void)
+{
+   static int s_pm = -1;
+   if (s_pm < 0) {
+      const char *v = getenv("TU_PRED_MODE");
+      s_pm = (v && v[0] >= '1' && v[0] <= '9') ? (v[0] - '0') : 0;
+   }
+   return s_pm;
+}
+
 static bool
 instr_can_be_predicated(nir_instr *instr)
 {
+   int pm = pons_pred_mode();
    /* Anything that doesn't expand to control-flow can be predicated. */
    switch (instr->type) {
    case nir_instr_type_alu:
    case nir_instr_type_deref:
-   case nir_instr_type_tex:
    case nir_instr_type_load_const:
    case nir_instr_type_undef:
    case nir_instr_type_phi:
       return true;
+   case nir_instr_type_tex:
+      return (pm == 0);
    case nir_instr_type_call:
    case nir_instr_type_cmat_call:
    case nir_instr_type_jump:
@@ -4677,7 +4721,8 @@ block_can_be_predicated(nir_block *block)
        * instructions in the false block are not simply jumped over. Therefore,
        * we fall back to normal branches for large blocks.
        */
-      if (++num_instrs > 32) {
+      unsigned lim = (pons_pred_mode() == 2) ? 8u : (pons_pred_mode() == 4 ? 12u : 32u);
+      if (++num_instrs > lim) {
          return false;
       }
    }
@@ -4738,7 +4783,7 @@ nif_can_be_predicated(nir_if *nif)
 static struct ir3_instruction *
 emit_predicated_branch(struct ir3_context *ctx, nir_if *nif)
 {
-   if (!ctx->compiler->has_predication)
+   if (!ctx->compiler->has_predication || pons_pred_mode() == 3)
       return NULL;
    if (!nif_can_be_predicated(nif))
       return NULL;
@@ -5873,6 +5918,292 @@ writes_3d_image(nir_shader *nir)
    return false;
 }
 
+
+/* PONS v83: Post-RA elimination of unused a1.x on sampler-less cat5 ops on gen7+.
+ * On gen7+ CAT5_BINDLESS_A1_IMM, all 8 immediate bits encode t#TEX (0..255) and
+ * tex_base is encoded in the instruction; a1.x ONLY holds (samp_idx<<3)|samp_base.
+ * Sampler-less ops (isam, isam.v, isaml, isamm, getinfo, getsize, getbuf) never read
+ * a sampler, so detaching their a1.x src AFTER ir3_ra preserves exact ir3_sched/RA
+ * batching & occupancy while eliminating mova1 a1.x,0 instructions, 6-cycle stalls,
+ * and postsched a1.x serialization! Controlled by TU_A1_NOSAMP=1. */
+static bool
+pons_instr_reads_a1(const struct ir3_instruction *instr)
+{
+   foreach_src (reg, instr) {
+      if (!(reg->flags & (IR3_REG_CONST | IR3_REG_IMMED | IR3_REG_DUMMY)) &&
+          reg->num == regid(REG_A0, 1))
+         return true;
+   }
+   return false;
+}
+
+static bool
+pons_strip_nosamp_a1(struct ir3 *ir, struct ir3_compiler *compiler)
+{
+   static int s_nosamp = -1;
+   if (s_nosamp < 0) {
+      const char *e = getenv("TU_A1_NOSAMP");
+      s_nosamp = (e && e[0] >= '1') ? (e[0] - '0') : 0;
+   }
+   if (!s_nosamp || compiler->gen < 7)
+      return false;
+
+   bool progress = false;
+   unsigned nblocks = 0;
+   foreach_block (block, &ir->block_list) {
+      block->index = nblocks++;
+      foreach_instr (instr, &block->instr_list) {
+         if ((instr->flags & IR3_INSTR_A1EN) &&
+             !(instr->flags & IR3_INSTR_S2EN) &&
+             (instr->opc == OPC_ISAM || instr->opc == OPC_ISAML ||
+              instr->opc == OPC_ISAMM || instr->opc == OPC_GETINFO ||
+              instr->opc == OPC_GETSIZE || instr->opc == OPC_GETBUF) &&
+             instr->address != NULL) {
+            /* Remove address register from srcs[] */
+            for (unsigned i = 0; i < instr->srcs_count; i++) {
+               if (instr->srcs[i] == instr->address) {
+                  for (unsigned j = i + 1; j < instr->srcs_count; j++)
+                     instr->srcs[j - 1] = instr->srcs[j];
+                  instr->srcs_count--;
+                  break;
+               }
+            }
+            instr->address = NULL;
+            progress = true;
+         }
+      }
+   }
+   if ((!progress && s_nosamp < 2) || nblocks == 0)
+      return false;
+
+   /* Backward CFG liveness for a1.x to safely delete dead mova1 writes */
+   bool *live_in = calloc(nblocks, sizeof(bool));
+   bool *live_out = calloc(nblocks, sizeof(bool));
+   bool *gen = calloc(nblocks, sizeof(bool));
+   bool *kill = calloc(nblocks, sizeof(bool));
+   foreach_block (block, &ir->block_list) {
+      bool killed = false;
+      foreach_instr (instr, &block->instr_list) {
+         if (!killed && pons_instr_reads_a1(instr))
+            gen[block->index] = true;
+         if (writes_addr1(instr))
+            killed = true;
+      }
+      kill[block->index] = killed;
+   }
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      foreach_block_rev (block, &ir->block_list) {
+         bool out = false;
+         for (unsigned i = 0; i < 2; i++) {
+            if (block->successors[i] && live_in[block->successors[i]->index])
+               out = true;
+         }
+         for (unsigned i = 0; i < block->physical_successors_count; i++) {
+            if (block->physical_successors[i] && live_in[block->physical_successors[i]->index])
+               out = true;
+         }
+         bool in = gen[block->index] || (out && !kill[block->index]);
+         if (out != live_out[block->index] || in != live_in[block->index]) {
+            live_out[block->index] = out;
+            live_in[block->index] = in;
+            changed = true;
+         }
+      }
+   }
+   foreach_block (block, &ir->block_list) {
+      bool live = live_out[block->index];
+      list_for_each_entry_safe_rev (struct ir3_instruction, instr, &block->instr_list, node) {
+         if (writes_addr1(instr) && instr->opc == OPC_MOV) {
+            if (!live) {
+               list_delinit(&instr->node);
+            } else {
+               live = false;
+            }
+         }
+         if (pons_instr_reads_a1(instr))
+            live = true;
+      }
+   }
+   /* PONS Wave 33 (TU_A1_NOSAMP=2):
+    * 1) Hoist constant mova1 a1.x, K from a conditional branch into its dominating
+    *    header block whenever a1.x is DEAD at the end of header (neither successor
+    *    reads a1.x before overwriting it). This hides the 6-cycle mova1 latency inside
+    *    header's ALU AND makes a1.x == K valid on BOTH branches!
+    * 2) Global CFG forward constant propagation for a1.x: delete any mova1 a1.x, K
+    *    whose incoming a1.x value along ALL predecessors is already guaranteed == K!
+    */
+   if (s_nosamp >= 2) {
+      struct ir3_block *after_pre = ir3_after_preamble(ir);
+      bool seen_after_pre = (after_pre == NULL);
+
+      /* Step 1: Safe diamond hoisting of constant mova1 into dead-a1 header */
+      foreach_block (block, &ir->block_list) {
+         if (!seen_after_pre) {
+            if (block == after_pre) seen_after_pre = true;
+            else continue;
+         }
+         /* Require 2 successors (conditional branch), both with !live_in */
+         if (!block->successors[0] || !block->successors[1])
+            continue;
+         if (live_in[block->successors[0]->index] || live_in[block->successors[1]->index])
+            continue;
+         /* Do not hoist across loop backedges or into blocks ending in shpe/kill */
+         if (list_is_empty(&block->instr_list))
+            continue;
+         struct ir3_instruction *term = list_last_entry(&block->instr_list, struct ir3_instruction, node);
+         if (!is_terminator(term) || term->opc == OPC_SHPE)
+            continue;
+         /* Check if either successor begins its a1.x life with a constant mova1 K */
+         struct ir3_instruction *cand_mov = NULL;
+         uint32_t cand_k = 0;
+         bool conflict = false;
+         for (int si = 0; si < 2; si++) {
+            struct ir3_block *succ = block->successors[si];
+            if (succ->predecessors_count != 1)
+               continue;
+            foreach_instr (ins, &succ->instr_list) {
+               if (pons_instr_reads_a1(ins))
+                  break;
+               if (writes_addr1(ins)) {
+                  if (ins->opc == OPC_MOV && ins->srcs_count == 1 &&
+                      (ins->srcs[0]->flags & IR3_REG_IMMED) &&
+                      !(ins->flags & IR3_INSTR_P)) {
+                     if (!cand_mov) {
+                        cand_mov = ins;
+                        cand_k = ins->srcs[0]->uim_val;
+                     } else if (cand_k != ins->srcs[0]->uim_val) {
+                        conflict = true;
+                     }
+                  }
+                  break;
+               }
+            }
+         }
+         if (cand_mov && !conflict) {
+            /* Clone mova1 K right before block's terminator */
+            struct ir3_instruction *hoisted = ir3_instr_clone(cand_mov);
+            list_delinit(&hoisted->node);
+            list_addtail(&hoisted->node, &term->node);
+            hoisted->block = block;
+         }
+      }
+
+      /* Step 2: Global forward CFG constant propagation for a1.x (only post-preamble) */
+      /* State encoding: 0 = TOP (unvisited), 1 = CONST (val in *_val), 2 = BOTTOM (unknown) */
+      uint8_t *in_st = calloc(nblocks, sizeof(uint8_t));
+      uint8_t *out_st = calloc(nblocks, sizeof(uint8_t));
+      uint32_t *in_val = calloc(nblocks, sizeof(uint32_t));
+      uint32_t *out_val = calloc(nblocks, sizeof(uint32_t));
+
+      struct ir3_block *entry_blk = after_pre ? after_pre : ir3_start_block(ir);
+      bool fchg = true;
+      while (fchg) {
+         fchg = false;
+         bool post_pre = (after_pre == NULL);
+         foreach_block (block, &ir->block_list) {
+            if (!post_pre) {
+               if (block == after_pre) post_pre = true;
+               else {
+                  out_st[block->index] = 2;
+                  continue;
+               }
+            }
+            uint8_t st = 0;
+            uint32_t val = 0;
+            if (block == entry_blk) {
+               st = 2;
+            } else {
+               /* Meet over ALL logical AND physical predecessors */
+               for (unsigned i = 0; i < block->predecessors_count; i++) {
+                  struct ir3_block *p = block->predecessors[i];
+                  uint8_t ps = out_st[p->index];
+                  uint32_t pv = out_val[p->index];
+                  if (ps == 0) continue;
+                  if (ps == 2) { st = 2; break; }
+                  if (st == 0) { st = 1; val = pv; }
+                  else if (val != pv) { st = 2; break; }
+               }
+               if (st != 2) {
+                  for (unsigned i = 0; i < block->physical_predecessors_count; i++) {
+                     struct ir3_block *p = block->physical_predecessors[i];
+                     uint8_t ps = out_st[p->index];
+                     uint32_t pv = out_val[p->index];
+                     if (ps == 0) continue;
+                     if (ps == 2) { st = 2; break; }
+                     if (st == 0) { st = 1; val = pv; }
+                     else if (val != pv) { st = 2; break; }
+                  }
+               }
+            }
+            uint8_t cur_st = st;
+            uint32_t cur_val = val;
+            foreach_instr (instr, &block->instr_list) {
+               if (writes_addr1(instr)) {
+                  if (instr->opc == OPC_MOV && instr->srcs_count == 1 &&
+                      (instr->srcs[0]->flags & IR3_REG_IMMED) &&
+                      !(instr->flags & IR3_INSTR_P)) {
+                     cur_st = 1;
+                     cur_val = instr->srcs[0]->uim_val;
+                  } else {
+                     cur_st = 2;
+                  }
+               }
+            }
+            if (st != in_st[block->index] || val != in_val[block->index] ||
+                cur_st != out_st[block->index] || cur_val != out_val[block->index]) {
+               in_st[block->index] = st;
+               in_val[block->index] = val;
+               out_st[block->index] = cur_st;
+               out_val[block->index] = cur_val;
+               fchg = true;
+            }
+         }
+      }
+
+      /* Delete every redundant constant mova1 a1.x, K */
+      bool post_pre = (after_pre == NULL);
+      foreach_block (block, &ir->block_list) {
+         if (!post_pre) {
+            if (block == after_pre) post_pre = true;
+            else continue;
+         }
+         uint8_t cur_st = in_st[block->index];
+         uint32_t cur_val = in_val[block->index];
+         foreach_instr_safe (instr, &block->instr_list) {
+            if (writes_addr1(instr)) {
+               if (instr->opc == OPC_MOV && instr->srcs_count == 1 &&
+                   (instr->srcs[0]->flags & IR3_REG_IMMED) &&
+                   !(instr->flags & IR3_INSTR_P)) {
+                  uint32_t k = instr->srcs[0]->uim_val;
+                  if (cur_st == 1 && cur_val == k) {
+                     list_delinit(&instr->node);
+                     continue;
+                  }
+                  cur_st = 1;
+                  cur_val = k;
+               } else {
+                  cur_st = 2;
+               }
+            }
+         }
+      }
+
+      free(in_st);
+      free(out_st);
+      free(in_val);
+      free(out_val);
+   }
+
+   free(live_in);
+   free(live_out);
+   free(gen);
+   free(kill);
+   return true;
+}
+
+
 int
 ir3_compile_shader_nir(struct ir3_compiler *compiler,
                        struct ir3_shader *shader,
@@ -6160,6 +6491,9 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
       IR3_PASS(ir, ir3_dce, so);
    }
 
+   ir->tight_cs_budget = (so->type == MESA_SHADER_COMPUTE &&
+      so->shader && so->shader->nir && so->shader->nir->info.uses_control_barrier &&
+      ((uint64_t)so->local_size[0] * so->local_size[1] * so->local_size[2] >= 512u));
    IR3_PASS(ir, ir3_sched_add_deps);
 
    /* At this point, all the dead code should be long gone: */
@@ -6169,6 +6503,242 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
    if (ret) {
       DBG("SCHED failed!");
       goto out;
+   }
+
+   {
+      static int s_cliff_sched = -1;
+      static int s_sam_hoist = -1;
+      if (s_cliff_sched < 0) {
+         const char *v = getenv("TU_CLIFF_SCHED");
+         s_cliff_sched = (v && v[0] >= '1' && v[0] <= '9') ? (v[0] - '0') : 0;
+      }
+      if (s_sam_hoist < 0) {
+         s_sam_hoist = 0;
+      }
+      int eff_cliff = pons_occ_rescue_pass ? 9 : s_cliff_sched;
+      if ((eff_cliff >= 1 &&
+           (so->type == MESA_SHADER_FRAGMENT || mesa_shader_stage_is_compute(so->type))) ||
+          (s_sam_hoist >= 1 && so->type == MESA_SHADER_FRAGMENT)) {
+         void *pctx = ralloc_context(NULL);
+         struct ir3_liveness *live1 = ir3_calc_liveness(pctx, ir);
+         struct ir3_pressure p1;
+         ir3_calc_pressure(so, live1, &p1);
+         ralloc_free(pctx);
+
+         unsigned rc1 = DIV_ROUND_UP(p1.full, 8);
+         bool dbl1 = ir3_should_double_threadsize(so, rc1);
+         unsigned ind1 = ir3_get_reg_independent_max_waves(so, dbl1);
+         unsigned w1 = MIN2(ind1, ir3_get_reg_dependent_max_waves(so->compiler, rc1, dbl1));
+
+         bool do_cliff = (eff_cliff >= 1 &&
+            (so->type == MESA_SHADER_FRAGMENT || mesa_shader_stage_is_compute(so->type)) &&
+            w1 < ind1 && p1.full > 96 && (eff_cliff < 3 || w1 <= 10));
+         bool do_hoist = (!do_cliff && s_sam_hoist >= 1 && so->type == MESA_SHADER_FRAGMENT &&
+            w1 >= 12 && p1.full >= 80 && p1.full <= 120);
+
+         if (do_cliff || do_hoist) {
+            unsigned nblocks = 0, total_ins = 0;
+            foreach_block (blk, &ir->block_list) {
+               nblocks++;
+               foreach_instr (ins, &blk->instr_list)
+                  total_ins++;
+            }
+            struct ir3_instruction **saved = malloc(total_ins * sizeof(*saved));
+            unsigned *bcounts = malloc(nblocks * sizeof(*bcounts));
+            uint16_t *bpeaks = malloc(nblocks * sizeof(*bpeaks));
+            if (saved && bcounts && bpeaks) {
+               unsigned bi = 0, ii = 0;
+               foreach_block (blk, &ir->block_list) {
+                  unsigned c = 0;
+                  foreach_instr (ins, &blk->instr_list) {
+                     saved[ii++] = ins;
+                     c++;
+                  }
+                  bpeaks[bi] = blk->peak_full_pressure;
+                  bcounts[bi++] = c;
+               }
+
+               if (do_cliff) {
+                  ir->cliff_pressure_mode = 1;
+                  ir->cliff_split_happened = false;
+                  int ret2 = ir3_sched(ir);
+                  ir->cliff_pressure_mode = 0;
+
+                  bool accept = false;
+                  unsigned p2_full = p1.full, w2 = w1;
+                  unsigned p3_full = p1.full, w3 = w1;
+                  if (ret2 == 0) {
+                     void *pctx2 = ralloc_context(NULL);
+                     struct ir3_liveness *live2 = ir3_calc_liveness(pctx2, ir);
+                     struct ir3_pressure p2;
+                     ir3_calc_pressure(so, live2, &p2);
+                     ralloc_free(pctx2);
+                     p2_full = p2.full;
+                     unsigned rc2 = DIV_ROUND_UP(p2.full, 8);
+                     bool dbl2 = ir3_should_double_threadsize(so, rc2);
+                     unsigned ind2 = ir3_get_reg_independent_max_waves(so, dbl2);
+                     w2 = MIN2(ind2, ir3_get_reg_dependent_max_waves(so->compiler, rc2, dbl2));
+                     if (w2 > w1)
+                        accept = true;
+                  }
+
+                  if (!accept && !ir->cliff_split_happened) {
+                     /* Restore exact Pass-1 instruction order */
+                     bi = 0; ii = 0;
+                     foreach_block (blk, &ir->block_list) {
+                        list_inithead(&blk->instr_list);
+                        unsigned c = bcounts[bi++];
+                        for (unsigned k = 0; k < c; k++)
+                           list_addtail(&saved[ii++]->node, &blk->instr_list);
+                     }
+
+                     /* Mode 4 / Mode 5: Depth-first strict pressure minimizer (tries mode=3 tex_cap=2, then mode=4 tex_cap=1) */
+                     if ((eff_cliff >= 4 && w1 <= 8) || (eff_cliff >= 7 && w1 <= 14)) {
+                        int modes[3] = {
+                           (eff_cliff >= 5) ? 3 : 2,
+                           (eff_cliff >= 5 && !(eff_cliff == 8 && w1 > 10)) ? 4 : 0,
+                           (eff_cliff >= 9) ? 5 : 0
+                        };
+                        unsigned c_thresh = (eff_cliff == 6) ? ((w1 <= 6) ? 192u : ((w1 <= 8) ? 152u : 128u)) : 0u;
+                        for (int mi = 0; mi < 3 && !accept && modes[mi] > 0; mi++) {
+                           {
+                              unsigned pbi = 0;
+                              foreach_block (blk, &ir->block_list)
+                                 blk->peak_full_pressure = bpeaks[pbi++];
+                           }
+                           ir->cliff_pressure_mode = modes[mi];
+                           ir->cliff_block_thresh = c_thresh;
+                           ir->cliff_split_happened = false;
+                           int ret3 = ir3_sched(ir);
+                           ir->cliff_pressure_mode = 0;
+                           ir->cliff_block_thresh = 0;
+                           if (ret3 == 0) {
+                              void *pctx3 = ralloc_context(NULL);
+                              struct ir3_liveness *live3 = ir3_calc_liveness(pctx3, ir);
+                              struct ir3_pressure p3;
+                              ir3_calc_pressure(so, live3, &p3);
+                              if (getenv("TU_CLIFF_DBG") && getenv("TU_CLIFF_DBG")[0] == '4' && modes[mi] == 4 && p3.full > 152) {
+                                 struct ir3_block *pblk = NULL;
+                                 unsigned pbi2 = 0, best_bi = 0;
+                                 foreach_block (blk, &ir->block_list) {
+                                    if (!pblk || blk->peak_full_pressure > pblk->peak_full_pressure) {
+                                       pblk = blk; best_bi = pbi2;
+                                    }
+                                    pbi2++;
+                                 }
+                                 if (pblk) {
+                                    unsigned li_full = 0, li_half = 0, li_cnt = 0;
+                                    fprintf(stderr, "LIVEIN_DUMP BLK#%u peak=%u (p3=%u)\n", best_bi, pblk->peak_full_pressure, p3.full);
+                                    for (unsigned di = 0; di < live3->definitions_count; di++) {
+                                       if (!BITSET_TEST(live3->live_in[pblk->index], di)) continue;
+                                       struct ir3_register *dreg = live3->definitions[di];
+                                       if (!dreg || !dreg->instr) continue;
+                                       if (dreg->flags & IR3_REG_SHARED) continue;
+                                       unsigned sz = reg_size(dreg);
+                                       if (dreg->flags & IR3_REG_HALF) li_half += sz;
+                                       else li_full += sz;
+                                       li_cnt++;
+                                       unsigned def_bi = dreg->instr->block ? dreg->instr->block->index : 9999;
+                                       fprintf(stderr, "  LI#%02u def_b%02u sz=%u %s opc=%d\n",
+                                               li_cnt, def_bi, sz, (dreg->flags & IR3_REG_HALF) ? "H" : "F",
+                                               (int)dreg->instr->opc);
+                                    }
+                                    fprintf(stderr, "LIVEIN_TOTAL BLK#%u: full_hu=%u half_hu=%u cnt=%u\n", best_bi, li_full, li_half, li_cnt);
+                                 }
+                              }
+                              ralloc_free(pctx3);
+                              p3_full = p3.full;
+                              if (getenv("TU_CLIFF_DBG") && getenv("TU_CLIFF_DBG")[0] == '5')
+                                 fprintf(stderr, "  mode=%d p3=%u(w%u)\n", modes[mi], p3.full,
+                                         MIN2(ir3_get_reg_independent_max_waves(so, ir3_should_double_threadsize(so, DIV_ROUND_UP(p3.full, 8))),
+                                              ir3_get_reg_dependent_max_waves(so->compiler, DIV_ROUND_UP(p3.full, 8), ir3_should_double_threadsize(so, DIV_ROUND_UP(p3.full, 8)))));
+                              unsigned rc3 = DIV_ROUND_UP(p3.full, 8);
+                              bool dbl3 = ir3_should_double_threadsize(so, rc3);
+                              unsigned ind3 = ir3_get_reg_independent_max_waves(so, dbl3);
+                              w3 = MIN2(ind3, ir3_get_reg_dependent_max_waves(so->compiler, rc3, dbl3));
+                              if (w3 > w1 || (getenv("TU_CLIFF_DBG") && getenv("TU_CLIFF_DBG")[0] == '2' && p3.full < p1.full))
+                                 accept = true;
+                           }
+                           if (!accept && (ret3 != 0 || !ir->cliff_split_happened)) {
+                              bi = 0; ii = 0;
+                              foreach_block (blk, &ir->block_list) {
+                                 list_inithead(&blk->instr_list);
+                                 unsigned c = bcounts[bi++];
+                                 for (unsigned k = 0; k < c; k++)
+                                    list_addtail(&saved[ii++]->node, &blk->instr_list);
+                              }
+                           } else if (!accept && ir->cliff_split_happened) {
+                              break;
+                           }
+                        }
+                     }
+                  }
+
+                  const char *sname = (so->shader && so->shader->nir && so->shader->nir->info.name)
+                                         ? so->shader->nir->info.name : "?";
+                  static int s_audit_cliff = -1;
+                  if (s_audit_cliff < 0) {
+                     const char *av = getenv("TU_IR3_AUDIT");
+                     s_audit_cliff = (av && av[0] == '1') ? 1 : 0;
+                  }
+                  if (getenv("TU_CLIFF_DBG") && p1.full >= 120) {
+                     fprintf(stderr, "CLIFF_DBG %s p1=%u(w%u) p2=%u(w%u) p3=%u(w%u) accept=%d split=%d\n", sname, p1.full, w1, p2_full, w2, p3_full, w3, (int)accept, (int)ir->cliff_split_happened);
+                     if (getenv("TU_CLIFF_DBG")[0] == '3' && !accept && p3_full > 128) {
+                        unsigned bi_d = 0;
+                        foreach_block (blk, &ir->block_list) {
+                           if (blk->peak_full_pressure >= (p3_full > 152 ? 152u : 128u))
+                              fprintf(stderr, "  BLK#%u peak=%u\n", bi_d, blk->peak_full_pressure);
+                           bi_d++;
+                        }
+                     }
+                  }
+                  if (s_audit_cliff && (accept || p1.full >= 170)) {
+                     FILE *cf = fopen("/data/user/0/io.github.pons/cache/amphora-tmp/cliff_diag.log", "a");
+                     if (cf) {
+                        fprintf(cf, "%s stage=%d name=%s p1=%u(w%u) p2=%u(w%u) p3=%u(w%u) accept=%d split=%d\n",
+                                accept ? "WIN" : "DIAG", (int)so->type, sname,
+                                p1.full, w1, p2_full, w2, p3_full, w3, (int)accept, (int)ir->cliff_split_happened);
+                        fclose(cf);
+                     }
+                  }
+               } else if (do_hoist) {
+                  ir->sam_hoist_mode = s_sam_hoist;
+                  ir->cliff_split_happened = false;
+                  int ret2 = ir3_sched(ir);
+                  ir->sam_hoist_mode = 0;
+
+                  bool accept_h = false;
+                  unsigned p2_full = p1.full, w2 = w1;
+                  if (ret2 == 0) {
+                     void *pctx2 = ralloc_context(NULL);
+                     struct ir3_liveness *live2 = ir3_calc_liveness(pctx2, ir);
+                     struct ir3_pressure p2;
+                     ir3_calc_pressure(so, live2, &p2);
+                     ralloc_free(pctx2);
+                     p2_full = p2.full;
+                     unsigned rc2 = DIV_ROUND_UP(p2.full, 8);
+                     bool dbl2 = ir3_should_double_threadsize(so, rc2);
+                     unsigned ind2 = ir3_get_reg_independent_max_waves(so, dbl2);
+                     w2 = MIN2(ind2, ir3_get_reg_dependent_max_waves(so->compiler, rc2, dbl2));
+                     if (w2 >= w1)
+                        accept_h = true;
+                  }
+                  if (!accept_h && !ir->cliff_split_happened) {
+                     bi = 0; ii = 0;
+                     foreach_block (blk, &ir->block_list) {
+                        list_inithead(&blk->instr_list);
+                        unsigned c = bcounts[bi++];
+                        for (unsigned k = 0; k < c; k++)
+                           list_addtail(&saved[ii++]->node, &blk->instr_list);
+                     }
+                  }
+               }
+            }
+            free(saved);
+            free(bcounts);
+            free(bpeaks);
+         }
+      }
    }
 
    ir3_debug_print(ir, "AFTER: ir3_sched");
@@ -6217,6 +6787,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
    }
 
    IR3_PASS(ir, ir3_remove_noop_subreg_moves);
+   IR3_PASS(ir, pons_strip_nosamp_a1, ctx->compiler);
    IR3_PASS(ir, ir3_postsched, so);
    IR3_PASS(ir, ir3_merge_rpt, so);
 

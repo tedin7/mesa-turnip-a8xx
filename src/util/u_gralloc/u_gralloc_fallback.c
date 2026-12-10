@@ -153,6 +153,11 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
       /* This UBWC flag was introduced in a5xx. */
       bool ubwc = hnd->handle->data[hnd->handle->numFds + 1] & 0x08000000;
       out->modifier = ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
+   } else if (hnd->handle->numInts >= 3) {
+      /* Modern QTI gralloc / snapalloc without 'gmsm' magic:
+       * int[0] = 0, int[1] = HAL format, int[2] = flags (0x08000000 = UBWC). */
+      bool ubwc = hnd->handle->data[hnd->handle->numFds + 2] & 0x08000000;
+      out->modifier = ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
    }
 #endif
 

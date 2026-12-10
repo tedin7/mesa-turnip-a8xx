@@ -185,6 +185,20 @@ tu_CreateSampler(VkDevice _device,
     * A6XX_TEX_SAMP_1_MIPFILTER_LINEAR_FAR disables mipmapping, but vk has no NONE mipfilter?
     */
 
+   {
+      static int s_diag = -1;
+      if (s_diag < 0) { const char *e = getenv("TU_DIAG_V112"); s_diag = (e && e[0] == '1') ? 1 : 0; }
+      if (__builtin_expect(s_diag, 0)) {
+         static uint32_t s_cnt = 0;
+         if (s_cnt < 64u) {
+            fprintf(stderr, "[TU_DIAG_SAMPLER #%u] aniso=%d maxAniso=%.1f min=%d mag=%d mip=%d addr=%d,%d bias=%.2f minLod=%.1f maxLod=%.1f cmp=%d\n",
+                    s_cnt++, (int)pCreateInfo->anisotropyEnable, pCreateInfo->maxAnisotropy,
+                    (int)pCreateInfo->minFilter, (int)pCreateInfo->magFilter, (int)pCreateInfo->mipmapMode,
+                    (int)pCreateInfo->addressModeU, (int)pCreateInfo->addressModeV,
+                    pCreateInfo->mipLodBias, pCreateInfo->minLod, pCreateInfo->maxLod, (int)pCreateInfo->compareEnable);
+         }
+      }
+   }
    *pSampler = tu_sampler_to_handle(sampler);
 
    return VK_SUCCESS;

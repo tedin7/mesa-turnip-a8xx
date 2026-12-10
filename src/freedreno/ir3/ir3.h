@@ -647,6 +647,11 @@ struct ir3_instruction_rpt {
 struct ir3 {
    struct ir3_compiler *compiler;
    mesa_shader_stage type;
+   bool tight_cs_budget;
+   int cliff_pressure_mode;
+   int sam_hoist_mode;
+   bool cliff_split_happened;
+   unsigned cliff_block_thresh;
 
    /* Ralloc linear context we use for instructions and regs, to reduce
     * allocation overhead and pack better than using ralloc directly.
@@ -753,6 +758,7 @@ struct ir3_block {
    struct ir3_block *successors[2];
 
    bool divergent_condition;
+   uint16_t peak_full_pressure;
 
    DECLARE_ARRAY(struct ir3_block *, predecessors);
    DECLARE_ARRAY(struct ir3_block *, physical_predecessors);
@@ -2184,6 +2190,19 @@ supports_ss(struct ir3_instruction *instr)
    return opc_cat(instr->opc) < 5 || opc_cat(instr->opc) == 7;
 }
 
+/* PONS v123: TU_V123_OPT (decimal bitmask, default 0) gates the v123 G-buffer
+ * FS codegen improvements. All of them are exact (bit-identical results). */
+static inline unsigned
+ir3_pons_v123_opt(void)
+{
+   static int s_v123 = -1;
+   if (s_v123 < 0) {
+      const char *v = getenv("TU_V123_OPT");
+      s_v123 = (v && v[0] >= '0' && v[0] <= '9') ? (int)strtoul(v, NULL, 10) : 0;
+   }
+   return (unsigned)s_v123;
+}
+
 /* The soft delay for approximating the cost of (ss). */
 static inline unsigned
 soft_ss_delay(struct ir3_instruction *instr)
@@ -2198,8 +2217,13 @@ soft_ss_delay(struct ir3_instruction *instr)
     * and so on. Not quite sure where it tapers out (ie. how many warps share an
     * SFU unit). But 10 seems like a reasonable # to choose:
     */
+   static int s_psched = -1;
+   if (s_psched < 0) {
+      const char *v = getenv("TU_POSTSCHED_OPT");
+      s_psched = (v && v[0] >= '1' && v[0] <= '3') ? (v[0] - '0') : 0;
+   }
    if (is_sfu(instr) || is_local_mem_load(instr))
-      return 10;
+      return (s_psched >= 2) ? 16 : 10;
 
    /* The blob adds 6 nops between shared producers and consumers, and before we
     * used (ss) this was sufficient in most cases.
@@ -2247,6 +2271,30 @@ soft_sy_delay(struct ir3_instruction *instr, struct ir3 *shader)
       else
          return 18 + 4 * components;
    } else if (is_tex_or_prefetch(instr)) {
+      static int s_psched_sy = -1;
+      if (s_psched_sy < 0) {
+         const char *v = getenv("TU_POSTSCHED_OPT");
+         s_psched_sy = (v && v[0] >= '1' && v[0] <= '3') ? (v[0] - '0') : 0;
+      }
+      unsigned mul = (s_psched_sy >= 2) ? 2 : 1;
+      if (double_wavesize) {
+         switch (components) {
+         case 1: return (58 / 2) * mul;
+         case 2: return (60 / 2) * mul;
+         case 3: return (77 / 2) * mul;
+         case 4: return (79 / 2) * mul;
+         default: UNREACHABLE("bad number of components");
+         }
+      } else {
+         switch (components) {
+         case 1: return 51 * mul;
+         case 2: return 53 * mul;
+         case 3: return 62 * mul;
+         case 4: return 64 * mul;
+         default: UNREACHABLE("bad number of components");
+         }
+      }
+   } else if (0) {
       if (double_wavesize) {
          switch (components) {
          case 1: return 58 / 2;

@@ -639,6 +639,19 @@ needs_binning_variant(struct ir3_shader_variant *v)
    return false;
 }
 
+__thread int pons_occ_rescue_pass = 0;
+__thread int pons_v123_alt_pass = 0;
+__thread int pons_v123_alt_cands = 0;
+
+/* PONS v123: static cost model used to pick between exact alternative
+ * compiles (same as the offline yardstick proxy). */
+static double
+pons_v123_variant_cost(const struct ir3_shader_variant *v)
+{
+   return (double)v->info.instrs_count + (double)v->info.nops_count +
+          (double)v->info.systall / 8.0 + (double)v->info.sstall / 8.0;
+}
+
 static struct ir3_shader_variant *
 create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
                bool write_disasm, void *mem_ctx)
@@ -660,7 +673,18 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
    if (ir3_disk_cache_retrieve(shader, v))
       return v;
 
+   static int s_occ_rescue = -1;
+   if (s_occ_rescue < 0) {
+      const char *ov = getenv("TU_OCC_RESCUE");
+      s_occ_rescue = (ov && ov[0] >= '1' && ov[0] <= '5') ? (ov[0] - '0') : 0;
+   }
+   nir_shader *pre_nir = NULL;
+
    if (!shader->nir_finalized) {
+      if ((s_occ_rescue >= 1 || (ir3_pons_v123_opt() & 1u)) &&
+          shader->type == MESA_SHADER_FRAGMENT && !needs_binning_variant(v))
+         pre_nir = nir_shader_clone(shader, shader->nir);
+      pons_v123_alt_cands = 0;
       ir3_nir_post_finalize(shader);
 
       if (ir3_shader_debug & IR3_DBG_DISASM) {
@@ -688,8 +712,91 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
    struct ir3_const_state *const_state = ir3_const_state_mut(v);
    const_state->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
 
-   if (!compile_variant(shader, v))
+   if (!compile_variant(shader, v)) {
+      ralloc_free(pre_nir);
       goto fail;
+   }
+
+   /* PONS v105 (TU_OCC_RESCUE): 2-pass automatic 8w->10w occupancy rescue ONLY for <=8w FS!
+    * Pass 1 keeps all >=10w G-Buffer/post-proc shaders at zero-bloat v100 speed. */
+   bool pons_try_rescue = false;
+   if (s_occ_rescue == 5)
+      pons_try_rescue = (v->info.max_waves <= 8 && v->outputs_count <= 2) ||
+                        (v->info.max_waves == 10 && v->info.sizedwords >= 4000u);
+   else if (s_occ_rescue == 4)
+      pons_try_rescue = (v->info.max_waves <= 8 && v->outputs_count <= 2);
+   else
+      pons_try_rescue = (v->info.max_waves <= 8 || (s_occ_rescue == 3 && v->info.max_waves <= 14));
+   if (pre_nir && pons_try_rescue) {
+      struct ir3_shader_variant *v2 = alloc_variant(shader, key, NULL, mem_ctx);
+      if (v2) {
+         v2->disasm_info.write_disasm = write_disasm;
+         nir_shader *orig_nir = shader->nir;
+         shader->nir = pre_nir;
+         pre_nir = NULL;
+         pons_occ_rescue_pass = 1;
+         ir3_nir_post_finalize(shader);
+         struct ir3_const_state *cs2 = ir3_const_state_mut(v2);
+         cs2->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+         bool ok2 = compile_variant(shader, v2);
+         pons_occ_rescue_pass = 0;
+         bool accept2 = ok2 &&
+                        v2->info.max_waves > v->info.max_waves &&
+                        v2->info.stp_count == 0 && v2->info.ldp_count == 0 &&
+                        (s_occ_rescue != 2 || v2->info.instrs_count <= v->info.instrs_count + 200) ;
+         if (accept2) {
+            if (v2->disasm_info.write_disasm)
+               v2->disasm_info.nir = nir_shader_as_str(shader->nir, v2);
+            ralloc_free(orig_nir);
+            ralloc_free(v);
+            v = v2;
+         } else {
+            ralloc_free(shader->nir);
+            shader->nir = orig_nir;
+            ralloc_free(v2);
+         }
+      }
+   }
+   /* PONS v123 (TU_V123_OPT & 1): if the first post_finalize saw f2f32(tex16)
+    * phis, compile an alternative with them narrowed (exact) and keep it only
+    * if it is strictly cheaper, never loses waves and never spills. */
+   if (pre_nir && pons_v123_alt_cands && (ir3_pons_v123_opt() & 3u)) {
+    int cands = pons_v123_alt_cands;
+    pons_v123_alt_cands = 0;
+    for (int alt = 1; alt <= 2; alt++) {
+      if (!(cands & alt))
+         continue;
+      struct ir3_shader_variant *v3 = alloc_variant(shader, key, NULL, mem_ctx);
+      if (v3) {
+         v3->disasm_info.write_disasm = write_disasm;
+         nir_shader *orig_nir = shader->nir;
+         shader->nir = nir_shader_clone(shader, pre_nir);
+         pons_v123_alt_pass = alt;
+         ir3_nir_post_finalize(shader);
+         struct ir3_const_state *cs3 = ir3_const_state_mut(v3);
+         cs3->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
+         bool ok3 = compile_variant(shader, v3);
+         pons_v123_alt_pass = 0;
+         bool accept3 = ok3 &&
+                        v3->info.stp_count == 0 && v3->info.ldp_count == 0 &&
+                        (v3->info.max_waves > v->info.max_waves ||
+                         (v3->info.max_waves == v->info.max_waves &&
+                          pons_v123_variant_cost(v3) < pons_v123_variant_cost(v)));
+         if (accept3) {
+            if (v3->disasm_info.write_disasm)
+               v3->disasm_info.nir = nir_shader_as_str(shader->nir, v3);
+            ralloc_free(orig_nir);
+            ralloc_free(v);
+            v = v3;
+         } else {
+            ralloc_free(shader->nir);
+            shader->nir = orig_nir;
+            ralloc_free(v3);
+         }
+      }
+    }
+   }
+   ralloc_free(pre_nir);
 
    if (needs_binning_variant(v) && !compile_variant(shader, v->binning))
       goto fail;

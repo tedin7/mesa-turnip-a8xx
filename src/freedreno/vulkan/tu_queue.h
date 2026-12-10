@@ -36,7 +36,56 @@ struct tu_queue
    unsigned render_pass_idx;
 
    int fence;           /* timestamp/fence of the last queue submission */
+
+   /* PONS v119: KGSL_CONTEXT_LPAC companion async compute context */
+   uint32_t lpac_queue_id;
+   uint32_t lpac_last_ts;
+   uint32_t gfx_geom_done_ts;
+   bool     has_lpac_last_ts;
+   bool     has_gfx_geom_done_ts;
+   bool     postfx_active_window;
 };
+
+static inline int pons_lpac_mode(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_LPAC");
+      s_v = (e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : 0;
+   }
+   return s_v;
+}
+static inline int pons_lpac_log_enabled(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_LPAC_LOG");
+      s_v = (e && e[0] == '1') ? 1 : 0;
+   }
+   return s_v;
+}
+static inline uint64_t pons_lpac_min_wgs(void) {
+   static int64_t s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_LPAC_MIN_WGS");
+      s_v = (e && e[0]) ? (int64_t)strtoull(e, NULL, 10) : 64;
+   }
+   return (uint64_t)s_v;
+}
+static inline int pons_lpac_ts_in_prefix(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_LPAC_TS");
+      s_v = (e && e[0] == '0') ? 0 : 1;
+   }
+   return s_v;
+}
+static inline int pons_lpac_route_copy(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_LPAC_ROUTE_COPY");
+      s_v = (e && e[0] == '0') ? 0 : 1;
+   }
+   return s_v;
+}
 VK_DEFINE_HANDLE_CASTS(tu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
 
 VkResult

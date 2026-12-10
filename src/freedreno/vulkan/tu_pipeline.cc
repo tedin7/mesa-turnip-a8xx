@@ -1904,6 +1904,11 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
       }
    }
 
+   /* PONS v128 C4: is the FS the 1:1 copy (fs.7757ee30)?  Looked at before
+    * tu_compile_shaders, which refills nir[] with NIR that it frees. */
+   const bool pons_c4_copy_fs = __builtin_expect(pons_c4_mode() != 0, 0) &&
+      pons_c4_is_copy_fs(stage_infos[MESA_SHADER_FRAGMENT], nir[MESA_SHADER_FRAGMENT]);
+
    struct tu_nir_shaders *nir_shaders = NULL;
    if (!must_compile)
       goto done;
@@ -2002,6 +2007,38 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
          }
       }
 
+      /* PONS v122 C1: cache objects carry no NIR; compile the tonemap FS in
+       * this process once so its post-lowering NIR can be captured. */
+      if (cache_hit && __builtin_expect(pons_c1_mode() != 0, 0) &&
+          (pons_c1_spirv_has(stage_infos[MESA_SHADER_FRAGMENT], false) ||
+           pons_c1_nir_is_tonemap(nir[MESA_SHADER_FRAGMENT])) &&
+          pons_c1_need_compile_fs(shaders[MESA_SHADER_FRAGMENT])) {
+         for (mesa_shader_stage s = MESA_SHADER_VERTEX; s < ARRAY_SIZE(nir);
+              s = static_cast<mesa_shader_stage>(s + 1)) {
+            if (shaders[s]) {
+               vk_pipeline_cache_object_unref(&builder->device->vk,
+                                              &shaders[s]->base);
+               shaders[s] = NULL;
+            }
+         }
+         cache_hit = false;
+      }
+      /* PONS v127 C2: same for the bloom upsample / bloom composite FS */
+      if (cache_hit && __builtin_expect(pons_c2_mode() != 0, 0) &&
+          (pons_c2_spirv_kind(stage_infos[MESA_SHADER_FRAGMENT]) ||
+           pons_c2_nir_kind(nir[MESA_SHADER_FRAGMENT])) &&
+          pons_c2_need_compile(shaders[MESA_SHADER_FRAGMENT])) {
+         for (mesa_shader_stage s = MESA_SHADER_VERTEX; s < ARRAY_SIZE(nir);
+              s = static_cast<mesa_shader_stage>(s + 1)) {
+            if (shaders[s]) {
+               vk_pipeline_cache_object_unref(&builder->device->vk,
+                                              &shaders[s]->base);
+               shaders[s] = NULL;
+            }
+         }
+         cache_hit = false;
+      }
+
       /* If the user asks us to keep the NIR around, we need to have it for a
        * successful cache hit. If we only have a "partial" cache hit, then we
        * still need to recompile in order to get the NIR.
@@ -2066,9 +2103,18 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
          if (!nir[stage])
             continue;
 
+         void *pons_c1_ext = pons_c1_detach(shaders[stage]);   /* PONS v122 C1 */
+         void *pons_c2_ext = pons_c2_detach(shaders[stage]);   /* PONS v127 C2 */
          shaders[stage] = tu_pipeline_cache_insert(builder->cache, shaders[stage]);
+         pons_c1_attach(builder->device, shaders[stage], pons_c1_ext);
+         pons_c2_attach(builder->device, shaders[stage], pons_c2_ext);
       }
    }
+
+   /* PONS v128 C4: tag the (possibly cached, shared) copy FS object; library
+    * links (goto done) reuse the library's already tagged object. */
+   if (pons_c4_copy_fs && shaders[MESA_SHADER_FRAGMENT])
+      shaders[MESA_SHADER_FRAGMENT]->pons_c4_kind = 1;
 
 done:
 
@@ -2260,6 +2306,9 @@ tu_pipeline_builder_parse_libraries(struct tu_pipeline_builder *builder,
       u_foreach_bit (i, library->base.set_state_mask) {
          pipeline->dynamic_state[i] = library->base.dynamic_state[i];
       }
+      /* PONS v129 C2h: with the blend draw state, what it encodes */
+      if (library->base.set_state_mask & (1u << TU_DYNAMIC_STATE_BLEND))
+         pipeline->pons_blend = library->base.pons_blend;
 
       if (contains_all_shader_state(library->state)) {
          pipeline->program = library->base.program;
@@ -3279,8 +3328,22 @@ tu6_calc_blend_lrz(const struct vk_color_blend_state *cb,
          continue;
 
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
-      if (att->blend_enable)
-         return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
+      if (att->blend_enable) {
+         static int s_lrz_opaque = -1;
+         if (s_lrz_opaque < 0) {
+            const char *ov = getenv("TU_LRZ_OPAQUE_BLEND");
+            s_lrz_opaque = (ov && ov[0] == '1') ? 1 : 0;
+         }
+         bool opaque_equiv = s_lrz_opaque &&
+            att->color_blend_op == VK_BLEND_OP_ADD &&
+            att->src_color_blend_factor == VK_BLEND_FACTOR_ONE &&
+            att->dst_color_blend_factor == VK_BLEND_FACTOR_ZERO &&
+            att->alpha_blend_op == VK_BLEND_OP_ADD &&
+            att->src_alpha_blend_factor == VK_BLEND_FACTOR_ONE &&
+            att->dst_alpha_blend_factor == VK_BLEND_FACTOR_ZERO;
+         if (!opaque_equiv)
+            return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
+      }
       if (!(cb->color_write_enables & (1u << i)))
          return TU_LRZ_BLEND_READS_DEST_OR_PARTIAL_WRITE;
       unsigned mask =
@@ -4073,6 +4136,22 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
                    builder->graphics_state.ms->alpha_to_coverage_enable,
                    builder->graphics_state.ms->alpha_to_one_enable,
                    builder->graphics_state.ms->sample_mask);
+   /* PONS v129 C2h: the blend draw state was just emitted by this builder
+    * (only the blend group holds CB_BLEND_EQUATIONS, and emit_pipeline_state
+    * adds a group's states to `remove` only when it emits it): keep what it
+    * encodes for attachment 0; cmd->vk.dynamic_graphics_state will not. */
+   if (BITSET_TEST(remove, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS)) {
+      pipeline->pons_blend.valid = true;
+      pipeline->pons_blend.logic_op_enable = cb->logic_op_enable;
+      pipeline->pons_blend.attachment_count = cb->attachment_count;
+      pipeline->pons_blend.color_write_enables = cb->color_write_enables;
+      pipeline->pons_blend.blend_enable0 =
+         cb->attachment_count > 0 && cb->attachments[0].blend_enable;
+      pipeline->pons_blend.write_mask0 =
+         cb->attachment_count > 0 ? cb->attachments[0].write_mask : 0;
+      pipeline->pons_blend.alpha_to_coverage =
+         builder->graphics_state.ms->alpha_to_coverage_enable;
+   }
    if (EMIT_STATE(blend_lrz, attachments_valid))
       tu_emit_blend_lrz(&pipeline->lrz_blend, cb,
                         builder->graphics_state.rp);
@@ -5065,6 +5144,15 @@ tu_compute_pipeline_create(VkDevice device,
                                   &application_cache_hit);
    }
 
+   /* PONS v122 C1: tag the CAS CS; compile it in-process once (NIR capture). */
+   bool pons_c1_is_cas;   /* no initializer: 'goto fail' may cross it */
+   pons_c1_is_cas = __builtin_expect(pons_c1_mode() != 0, 0) &&
+                    pons_c1_spirv_has(stage_info, true);
+   if (shader && pons_c1_is_cas && pons_c1_need_compile_cs()) {
+      vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
+      shader = NULL;
+   }
+
    if (application_cache_hit && cache != dev->mem_cache) {
       pipeline_feedback.flags |=
          VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
@@ -5098,6 +5186,8 @@ tu_compute_pipeline_create(VkDevice device,
 
       shader = tu_pipeline_cache_insert(cache, shader);
    }
+   if (pons_c1_is_cas && shader)   /* PONS v122 C1 */
+      shader->pons_c1_kind = 1;
 
    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
 
@@ -5190,6 +5280,16 @@ tu_CreateComputePipelines(VkDevice device,
    return final_result;
 }
 TU_GENX(tu_CreateComputePipelines);
+
+/* PONS v122 C1 */
+template <chip CHIP>
+void
+pons_c1_emit_program_state(struct tu_cs *sub_cs, struct tu_program_state *prog,
+                           struct tu_shader **shaders)
+{
+   tu_emit_program_state<CHIP>(sub_cs, prog, shaders);
+}
+TU_GENX(pons_c1_emit_program_state);
 
 VKAPI_ATTR void VKAPI_CALL
 tu_DestroyPipeline(VkDevice _device,

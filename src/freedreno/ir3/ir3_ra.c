@@ -1535,13 +1535,38 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
     * potentially avoids needing (ss) syncs for write after read hazards for
     * SFU instructions:
     */
-   if (is_sfu(reg->instr) || is_alu(reg->instr)) {
+   static int s_cs_rr = -1;
+   if (s_cs_rr < 0) {
+      const char *v = getenv("TU_CS_RR");
+      s_cs_rr = (v && v[0] == '1') ? 1 : 0;
+   }
+   static int s_fs_rr = -1;
+   if (s_fs_rr < 0) {
+      const char *v = getenv("TU_FS_RR");
+      s_fs_rr = (v && v[0] >= '1' && v[0] <= '2') ? (v[0] - '0') : 0;
+   }
+   bool try_gap_first = ((s_fs_rr == 1 && ctx->stage == MESA_SHADER_FRAGMENT) ||
+                         (s_fs_rr == 2 && (ctx->stage == MESA_SHADER_FRAGMENT ||
+                                           ctx->stage == MESA_SHADER_COMPUTE))) &&
+      file == &ctx->full && !is_sfu(reg->instr) && is_alu(reg->instr);
+   if (try_gap_first) {
+      physreg_t rr_reg =
+         find_best_gap(ctx, file, reg, file_size, size, reg_elem_size(reg));
+      if (rr_reg != (physreg_t)~0u)
+         return rr_reg;
+   }
+   bool skip_src_reuse = s_cs_rr &&
+      ctx->stage == MESA_SHADER_COMPUTE &&
+      file == &ctx->full &&
+      !is_sfu(reg->instr);
+   if (!skip_src_reuse && (is_sfu(reg->instr) || is_alu(reg->instr))) {
       physreg_t src_reg = try_allocate_src(ctx, file, reg);
       if (src_reg != (physreg_t)~0)
          return src_reg;
    }
 
    physreg_t best_reg =
+      try_gap_first ? (physreg_t)~0u :
       find_best_gap(ctx, file, reg, file_size, size, reg_elem_size(reg));
    if (best_reg != (physreg_t)~0u) {
       return best_reg;
@@ -2829,6 +2854,8 @@ ir3_ra(struct ir3_shader_variant *v)
 
    struct ir3_pressure max_pressure;
    ir3_calc_pressure(v, live, &max_pressure);
+   v->raw_full_pressure = (uint16_t)MIN2(max_pressure.full, 65535u);
+   v->raw_shared_pressure = (uint16_t)MIN2(max_pressure.shared, 65535u);
    d("max pressure:");
    d("\tfull: %u", max_pressure.full);
    d("\thalf: %u", max_pressure.half);
@@ -2871,6 +2898,28 @@ ir3_ra(struct ir3_shader_variant *v)
       limit_pressure.full =
          MIN2(limit_pressure.full,
               ROUND_DOWN_TO(phys_file_size - limit_pressure.half, 4 * 2));
+   }
+
+   {
+      static int s_fs_wt = -1;
+      static int s_fs_wx = -1;
+      if (s_fs_wt < 0) {
+         const char *v_env = getenv("TU_FS_WAVE_TARGET");
+         s_fs_wt = (v_env && v_env[0]) ? atoi(v_env) : 0;
+         const char *x_env = getenv("TU_FS_WAVE_EXCESS");
+         s_fs_wx = (x_env && x_env[0]) ? atoi(x_env) : 56;
+      }
+      if (s_fs_wt >= 128 && s_fs_wt <= 256 &&
+          v->type == MESA_SHADER_FRAGMENT && v->mergedregs &&
+          max_pressure.full > (unsigned)s_fs_wt &&
+          max_pressure.full <= (unsigned)(s_fs_wt + s_fs_wx) &&
+          limit_pressure.full > (unsigned)s_fs_wt) {
+         struct ir3_pressure min_p;
+         calc_min_limit_pressure(v, live, &min_p);
+         if ((unsigned)s_fs_wt >= min_p.full) {
+            limit_pressure.full = (unsigned)s_fs_wt;
+         }
+      }
    }
 
    d("limit pressure:");

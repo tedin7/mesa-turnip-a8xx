@@ -19,6 +19,7 @@
 #include "common/freedreno_gpu_event.h"
 #include "tu_buffer.h"
 #include "tu_cmd_buffer.h"
+#include "tu_queue.h"
 #include "tu_cs.h"
 #include "tu_device.h"
 #include "tu_rmv.h"
@@ -961,6 +962,7 @@ tu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
                            VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
+   if (!cmdbuf->lpac_sealed) tu_lpac_seal(cmdbuf); pons_lpac_trace(cmdbuf, __func__);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
    struct tu_cs *cs = &cmdbuf->cs;
@@ -1059,6 +1061,7 @@ tu_CmdResetQueryPool(VkCommandBuffer commandBuffer,
                      uint32_t queryCount)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
+   if (!cmdbuf->lpac_sealed) tu_lpac_seal(cmdbuf); pons_lpac_trace(cmdbuf, __func__);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
 
    switch (pool->vk.query_type) {
@@ -1468,8 +1471,26 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
                            uint32_t index)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
+   if (!cmdbuf->lpac_sealed) tu_lpac_seal(cmdbuf);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
+   if (__builtin_expect(!pons_lpac_log_enabled() && PONS_FUSE_WATCH(cmdbuf), 0))
+      pons_lpac_trace(cmdbuf, "tu_CmdBeginQueryIndexedEXT");
+   if (__builtin_expect(pons_lpac_log_enabled(), 0)) {
+      const char *qt = "Q?";
+      switch (pool->vk.query_type) {
+      case VK_QUERY_TYPE_OCCLUSION: qt = "Qocc"; break;
+      case VK_QUERY_TYPE_PIPELINE_STATISTICS: qt = "Qstat"; break;
+      case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: qt = "Qxfb"; break;
+      case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: qt = "Qprim"; break;
+      case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR: qt = "Qperf"; break;
+      default: break;
+      }
+      pons_lpac_trace(cmdbuf, qt);
+      static int s_once = 0;
+      if (pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS && !__atomic_exchange_n(&s_once, 1, __ATOMIC_RELAXED))
+         fprintf(stderr, "[TU_LPAC] Qstat pipeline_statistics=0x%x\n", (unsigned)pool->vk.pipeline_statistics);
+   }
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
@@ -2241,6 +2262,7 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
                          uint32_t index)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
+   if (!cmdbuf->lpac_sealed) tu_lpac_seal(cmdbuf); pons_lpac_trace(cmdbuf, __func__);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
 
@@ -2284,6 +2306,30 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
+   if (__builtin_expect(PONS_FUSE_WATCH(cmd), 0))
+      pons_lpac_trace(cmd, "TS");
+   if (!cmd->lpac_sealed) {
+      if (cmd->lpac_active && !cmd->state.pass && pons_lpac_ts_in_prefix()) {
+         /* PONS v119d: keep the pure-compute prefix open and record the
+          * timestamp at the same program-order point on the prefix stream
+          * (LPAC, or GFX when the prefix falls back). Only silicon-verified
+          * LPAC packets: WFI, CP_REG_TO_MEM(ALWAYS_ON), CP_MEM_WRITE. */
+         struct tu_cs *lcs = tu_lpac_acquire_cs(cmd);
+         VkPipelineStageFlags2 top_flags =
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+         if (pipelineStage & ~top_flags)
+            tu_cs_emit_wfi(lcs);
+         lcs->reg_to_mem(query_result_iova(pool, query, uint64_t, 0),
+                         CP_ALWAYS_ON_COUNTER(CHIP));
+         tu_cs_emit_pkt7(lcs, CP_MEM_WRITE, 4);
+         tu_cs_emit_qw(lcs, query_available_iova(pool, query));
+         tu_cs_emit_qw(lcs, 0x1);
+         cmd->lpac_ts_ops++;
+         return;
+      }
+      tu_lpac_seal(cmd);
+   }
 
    /* Inside a render pass, just write the timestamp multiple times so that
     * the user gets the last one if we use GMEM. There isn't really much

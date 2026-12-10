@@ -739,6 +739,8 @@ struct ir3_shader_variant {
 
    /* Whether early preamble is enabled. */
    bool early_preamble;
+   uint16_t raw_full_pressure;
+   uint16_t raw_shared_pressure;
 
    /* Size in bytes of required shared memory */
    unsigned shared_size;

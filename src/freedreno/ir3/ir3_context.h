@@ -92,6 +92,7 @@ struct ir3_context {
    unsigned num_arrays;
 
    unsigned loop_depth;
+   bool in_preamble;
 
    /* a common pattern for indirect addressing is to request the
     * same address register multiple times.  To avoid generating
@@ -174,6 +175,7 @@ struct ir3_context_funcs {
 extern const struct ir3_context_funcs ir3_a4xx_funcs;
 extern const struct ir3_context_funcs ir3_a6xx_funcs;
 
+unsigned pons_v123_cs_bits(void);
 struct ir3_context *ir3_context_init(struct ir3_compiler *compiler,
                                      struct ir3_shader *shader,
                                      struct ir3_shader_variant *so);

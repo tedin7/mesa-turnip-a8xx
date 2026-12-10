@@ -90,10 +90,13 @@ struct ir3_sched_ctx {
 
    int remaining_kills;
    int remaining_tex;
+   int block_initial_tex;
+   int block_initial_instrs;
 
    bool error;
 
    unsigned ip;
+   unsigned sched_seq;
 
    int sy_delay;
    int ss_delay;
@@ -137,6 +140,8 @@ struct ir3_sched_node {
     */
    struct ir3_instruction *collect;
    bool partially_live;
+   bool urgent_collect;
+   unsigned last_parent_seq;
 
    /* Is this instruction a direct or indirect dependency for a kill?
     * If so, we should prioritize it when possible
@@ -286,6 +291,8 @@ split_addr(struct ir3_sched_ctx *ctx, struct ir3_instruction **addr,
        */
       if (indirect->address->def == (*addr)->dsts[0]) {
          if (!new_addr) {
+            if (ctx->ir)
+               ctx->ir->cliff_split_happened = true;
             new_addr = split_instr(ctx, *addr);
             /* original addr is scheduled, but new one isn't: */
             new_addr->flags &= ~IR3_INSTR_MARK;
@@ -304,7 +311,8 @@ split_addr(struct ir3_sched_ctx *ctx, struct ir3_instruction **addr,
    /* all remaining indirects remapped to new addr: */
    *addr = NULL;
 
-   assert(new_addr);
+   if (!new_addr)
+      return NULL;
    list_delinit(&new_addr->node);
    list_addtail(&new_addr->node, &ctx->unscheduled_list);
 
@@ -408,12 +416,38 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
    /* If this instruction is a meta:collect src, mark the remaining
     * collect srcs as partially live.
     */
+   ctx->sched_seq++;
    if (n->collect) {
       foreach_ssa_src (src, n->collect) {
          if (src->block != instr->block)
             continue;
          struct ir3_sched_node *sn = src->data;
          sn->partially_live = true;
+      }
+      if (ctx->ir && ctx->ir->cliff_pressure_mode >= 5) {
+         struct ir3_instruction *q[128];
+         unsigned qh = 0, qt = 0;
+         foreach_ssa_src (src, n->collect) {
+            if (src->block != instr->block || is_scheduled(src))
+               continue;
+            struct ir3_sched_node *sn = src->data;
+            if (sn && !sn->urgent_collect && qt < 128) {
+               sn->urgent_collect = true;
+               q[qt++] = src;
+            }
+         }
+         while (qh < qt) {
+            struct ir3_instruction *cur = q[qh++];
+            foreach_ssa_src (psrc, cur) {
+               if (psrc->block != instr->block || is_scheduled(psrc))
+                  continue;
+               struct ir3_sched_node *psn = psrc->data;
+               if (psn && !psn->urgent_collect && qt < 128) {
+                  psn->urgent_collect = true;
+                  q[qt++] = psrc;
+               }
+            }
+         }
       }
    }
 
@@ -432,6 +466,7 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
       struct ir3_sched_node *child =
          container_of(edge->child, struct ir3_sched_node, dag);
       child->earliest_ip = MAX2(child->earliest_ip, ctx->ip + delay);
+      child->last_parent_seq = ctx->sched_seq;
    }
 
    dag_prune_head(ctx->dag, &n->dag);
@@ -588,7 +623,9 @@ check_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
     * though, as scheduling a new a0.x write might free up more instructions
     * that can lower register pressure.
     */
-   if (writes_addr0(instr) && ctx->addr0 && ctx->addr0_scheduled_uses < 4) {
+   if (writes_addr0(instr) && ctx->addr0 &&
+       (ctx->addr0_scheduled_uses < 4 ||
+        (ctx->ir && (ctx->ir->cliff_pressure_mode >= 1 || ctx->ir->sam_hoist_mode >= 1)))) {
       assert(ctx->addr0 != instr);
       notes->addr0_conflict = true;
       return false;
@@ -607,7 +644,9 @@ check_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
     * pile up. Experimentally, it was found that just allowing a1.x writes to be
     * scheduled again immediately gives the best results.
     */
-   if (writes_addr1(instr) && ctx->addr1 && ctx->addr1_scheduled_uses < 1) {
+   if (writes_addr1(instr) && ctx->addr1 &&
+       (ctx->addr1_scheduled_uses < 1 ||
+        (ctx->ir && (ctx->ir->cliff_pressure_mode >= 1 || ctx->ir->sam_hoist_mode >= 1)))) {
       assert(ctx->addr1 != instr);
       notes->addr1_conflict = true;
       return false;
@@ -626,7 +665,12 @@ check_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
     *
     * TODO we could handle this by false-deps now, probably.
     */
-   if (is_kill_or_demote(instr)) {
+   static int s_bary_sched = -1;
+   if (s_bary_sched < 0) {
+      const char *bv = getenv("TU_BARY_SCHED");
+      s_bary_sched = bv ? atoi(bv) : 0;
+   }
+   if (is_kill_or_demote(instr) && !(s_bary_sched & 4)) {
       struct ir3 *ir = ctx->ir;
 
       for (unsigned i = 0; i < ir->baryfs_count; i++) {
@@ -680,7 +724,12 @@ nearest_use(struct ir3_instruction *instr)
     * prefer to get these scheduled earlier, to unlock varying
     * storage for more VS jobs:
     */
-   if (is_input(instr))
+   static int s_bary_near = -1;
+   if (s_bary_near < 0) {
+      const char *bv = getenv("TU_BARY_SCHED");
+      s_bary_near = bv ? atoi(bv) : 0;
+   }
+   if (is_input(instr) && !(s_bary_near & 1))
       nearest /= 2;
 
    return nearest;
@@ -750,9 +799,51 @@ live_effect(struct ir3_instruction *instr)
  * outstanding SFU/tex instructions to prevent a blowup in register pressure.
  */
 static bool
+pons_has_in_block_src(struct ir3_instruction *instr)
+{
+   foreach_ssa_src_n (src, i, instr) {
+      if (__is_false_dep(instr, i))
+         continue;
+      if (src->block == instr->block)
+         return true;
+   }
+   return false;
+}
+
+static int
+pons_tight_cs_sched_mode(struct ir3_sched_ctx *ctx)
+{
+   if (!ctx->ir)
+      return 0;
+   if (ctx->ir->cliff_pressure_mode >= 4)
+      return 2;
+   if (ctx->ir->cliff_pressure_mode == 3)
+      return 3;
+   if (ctx->ir->cliff_pressure_mode >= 2)
+      return 2;
+   if (ctx->ir->cliff_pressure_mode == 1)
+      return 3;
+   if (!ctx->ir->tight_cs_budget)
+      return 0;
+   static int s_tight = -1;
+   if (s_tight < 0) {
+      const char *v = getenv("TU_TIGHT_CS_SCHED");
+      s_tight = (v && v[0] >= 49 && v[0] <= 51) ? (v[0] - 48) : 0;
+   }
+   return s_tight;
+}
+
+static bool
 should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
 {
-   if (ctx->ss_delay) {
+   static int s_cs_ss_cap_early = -1;
+   if (s_cs_ss_cap_early < 0) {
+      const char *cv = getenv("TU_CS_SS_CAP");
+      s_cs_ss_cap_early = (cv && cv[0] >= '1' && cv[0] <= '8') ? (cv[0] - '0') : 8;
+   }
+   unsigned ss_cap_early = (ctx->ir->type == MESA_SHADER_COMPUTE) ? (unsigned)s_cs_ss_cap_early : 8u;
+   if ((!ctx->ir || ctx->ir->cliff_pressure_mode < 3) &&
+       ctx->ss_delay && (ctx->ss_index - ctx->first_outstanding_ss_index < ss_cap_early)) {
       if (sched_check_src_cond(instr, is_outstanding_ss, ctx))
          return true;
    }
@@ -762,7 +853,8 @@ should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
     * limit this rule to cases where there are remaining texture
     * fetches
     */
-   if (ctx->sy_delay && ctx->remaining_tex) {
+   int tight_m = pons_tight_cs_sched_mode(ctx);
+   if (!ctx->ir->cliff_pressure_mode && tight_m < 3 && ctx->sy_delay && ctx->remaining_tex) {
       if (sched_check_src_cond(instr, is_outstanding_sy, ctx))
          return true;
    }
@@ -773,10 +865,27 @@ should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
     * and prevents unacceptably large increases in register pressure from too
     * many outstanding texture instructions.
     */
-   if (ctx->sy_index - ctx->first_outstanding_sy_index >= 8 && is_sy_producer(instr))
+   static int s_tex_cap = -1;
+   if (s_tex_cap < 0) {
+      const char *v = getenv("TU_SCHED_TEX_CAP");
+      s_tex_cap = (v && v[0] >= '1' && v[0] <= '9') ? atoi(v) : 8;
+      if (s_tex_cap < 1 || s_tex_cap > 16) s_tex_cap = 8;
+   }
+   unsigned eff_tex_cap = (unsigned)s_tex_cap;
+   if (tight_m >= 1)
+      eff_tex_cap = (tight_m == 2) ? 1u : 2u;
+   if (ctx->sy_index - ctx->first_outstanding_sy_index >= eff_tex_cap && is_sy_producer(instr))
       return true;
 
-   if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
+   static int s_cs_ss_cap = -1;
+   if (s_cs_ss_cap < 0) {
+      const char *cv = getenv("TU_CS_SS_CAP");
+      s_cs_ss_cap = (cv && cv[0] >= '1' && cv[0] <= '8') ? (cv[0] - '0') : 8;
+   }
+   unsigned ss_cap = (ctx->ir->type == MESA_SHADER_COMPUTE) ? (unsigned)s_cs_ss_cap : 8u;
+   if (tight_m >= 1)
+      ss_cap = (tight_m == 2) ? 1u : 2u;
+   if (ctx->ss_index - ctx->first_outstanding_ss_index >= ss_cap && is_ss_producer(instr))
       return true;
 
    if (writes_addr0(instr) && ctx->addr0)
@@ -849,33 +958,62 @@ choose_instr_dec(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
       if (!check_instr(ctx, notes, n->instr))
          continue;
 
+      static int s_ready_prio = -1;
+      if (s_ready_prio < 0) {
+         const char *v = getenv("TU_SCHED_READY_PRIO");
+         s_ready_prio = (v && v[0] >= '1' && v[0] <= '2') ? (v[0] - '0') : 0;
+      }
       enum choose_instr_dec_rank rank;
-      if (live < 0) {
-         /* Prioritize instrs which free up regs and can be scheduled with no
-          * delay.
-          */
+      if (s_ready_prio >= 1 && pons_tight_cs_sched_mode(ctx) == 0) {
+         /* On Adreno 830 (alu_to_alu=3), prioritizing ready (d==0) neutral instrs
+          * ahead of stalled (d>0) freeing instrs never raises register pressure
+          * while filling 3-cycle delay slots instead of emitting (nop3). */
+         if (d == 0)
+            rank = (live < 0) ? DEC_FREED_READY : DEC_FREED;
+         else
+            rank = (live < 0) ? DEC_NEUTRAL_READY : DEC_NEUTRAL;
+      } else if (live < 0) {
          if (d == 0)
             rank = DEC_FREED_READY;
          else
             rank = DEC_FREED;
       } else {
-         /* Contra the paper, pick a leader with no effect on used regs.  This
-          * may open up new opportunities, as otherwise a single-operand instr
-          * consuming a value will tend to block finding freeing that value.
-          * This had a massive effect on reducing spilling on V3D.
-          *
-          * XXX: Should this prioritize ready?
-          */
          if (d == 0)
             rank = DEC_NEUTRAL_READY;
          else
             rank = DEC_NEUTRAL;
       }
 
-      /* Prefer higher-ranked instructions, or in the case of a rank tie, the
-       * highest latency-to-end-of-program instruction.
-       */
-      if (!chosen || rank > chosen_rank ||
+      if (ctx->ir && ctx->ir->cliff_pressure_mode >= 3) {
+         if (!chosen) {
+            chosen = n;
+            chosen_rank = rank;
+         } else {
+            int cl = live_effect(chosen->instr);
+            bool n_col = (n->instr->opc == OPC_META_COLLECT);
+            bool c_col = (chosen->instr->opc == OPC_META_COLLECT);
+            bool better = false;
+            if (live < cl)
+               better = true;
+            else if (live == cl) {
+               if (n_col != c_col)
+                  better = n_col;
+               else if (ctx->ir->cliff_pressure_mode >= 5) {
+                  if (n->urgent_collect != chosen->urgent_collect)
+                     better = n->urgent_collect;
+                  else if (n->last_parent_seq != chosen->last_parent_seq)
+                     better = (n->last_parent_seq > chosen->last_parent_seq);
+                  else if (n->instr->serialno < chosen->instr->serialno)
+                     better = true;
+               } else if (n->instr->serialno < chosen->instr->serialno)
+                  better = true;
+            }
+            if (better) {
+               chosen = n;
+               chosen_rank = rank;
+            }
+         }
+      } else if (!chosen || rank > chosen_rank ||
           (rank == chosen_rank && chosen->max_delay < n->max_delay)) {
          chosen = n;
          chosen_rank = rank;
@@ -948,7 +1086,73 @@ choose_instr_inc(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
 
       unsigned distance = nearest_use(n->instr);
 
-      if (!chosen || rank > chosen_rank ||
+      if (ctx->ir && ctx->ir->cliff_pressure_mode >= 5) {
+         int nt = (n->instr->opc == OPC_META_COLLECT) ? 0
+                : is_sy_producer(n->instr) ? 4
+                : (n->urgent_collect ? 1 : (n->last_parent_seq > 0 ? 2 : 3));
+         if (!chosen) {
+            chosen = n;
+            chosen_distance = distance;
+            chosen_rank = rank;
+         } else {
+            int ct = (chosen->instr->opc == OPC_META_COLLECT) ? 0
+                   : is_sy_producer(chosen->instr) ? 4
+                   : (chosen->urgent_collect ? 1 : (chosen->last_parent_seq > 0 ? 2 : 3));
+            bool better = false;
+            if (nt < ct) {
+               better = true;
+            } else if (nt == ct) {
+               if (n->last_parent_seq != chosen->last_parent_seq)
+                  better = (n->last_parent_seq > chosen->last_parent_seq);
+               else {
+                  int nl = live_effect(n->instr);
+                  int cl = live_effect(chosen->instr);
+                  if (nl != cl)
+                     better = (nl < cl);
+                  else if (distance != chosen_distance)
+                     better = (distance < chosen_distance);
+                  else if (n->instr->serialno < chosen->instr->serialno)
+                     better = true;
+               }
+            }
+            if (better) {
+               chosen = n;
+               chosen_distance = distance;
+               chosen_rank = rank;
+            }
+         }
+      } else if (ctx->ir && ctx->ir->cliff_pressure_mode >= 3) {
+         int nt = (n->instr->opc == OPC_META_COLLECT || is_sy_producer(n->instr))
+                     ? 0
+                     : (pons_has_in_block_src(n->instr) ? 1 : 2);
+         if (!chosen) {
+            chosen = n;
+            chosen_distance = distance;
+            chosen_rank = rank;
+         } else {
+            int ct = (chosen->instr->opc == OPC_META_COLLECT || is_sy_producer(chosen->instr))
+                        ? 0
+                        : (pons_has_in_block_src(chosen->instr) ? 1 : 2);
+            if (nt < ct || (nt == ct && n->instr->serialno < chosen->instr->serialno)) {
+               chosen = n;
+               chosen_distance = distance;
+               chosen_rank = rank;
+            }
+         }
+      } else if (ctx->ir && ctx->ir->cliff_pressure_mode) {
+         int cur_live = live_effect(n->instr);
+         if (ctx->ir->cliff_pressure_mode >= 2 && is_sy_producer(n->instr))
+            cur_live += 16;
+         int chosen_live = chosen ? (live_effect(chosen->instr) +
+            ((ctx->ir->cliff_pressure_mode >= 2 && is_sy_producer(chosen->instr)) ? 16 : 0)) : INT_MAX;
+         if (!chosen || cur_live < chosen_live ||
+             (cur_live == chosen_live && (rank > chosen_rank ||
+              (rank == chosen_rank && distance < chosen_distance)))) {
+            chosen = n;
+            chosen_distance = distance;
+            chosen_rank = rank;
+         }
+      } else if (!chosen || rank > chosen_rank ||
           (rank == chosen_rank && distance < chosen_distance)) {
          chosen = n;
          chosen_distance = distance;
@@ -1030,9 +1234,138 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
    if (chosen)
       return chosen->instr;
 
+   static int s_a1_drain = -1;
+   if (s_a1_drain < 0) {
+      const char *v = getenv("TU_A1_DRAIN");
+      s_a1_drain = (v && v[0] >= '1' && v[0] <= '2') ? (v[0] - '0') : 0;
+   }
+   bool a1_drain_ok = (s_a1_drain == 1 && ctx->addr1) ||
+                      (s_a1_drain == 2 && ctx->addr1 && ctx->block_initial_instrs >= 100);
+   if (ctx->ir && ((ctx->ir->cliff_pressure_mode >= 1 && (ctx->addr0 || ctx->addr1)) || a1_drain_ok)) {
+      struct ir3_sched_node *best_addr = NULL;
+      foreach_sched_node (n, &ctx->dag->heads) {
+         struct ir3_instruction *ins = n->instr;
+         if (!ins->address)
+            continue;
+         bool uses_a0 = ctx->addr0 && ins->address->def == ctx->addr0->dsts[0];
+         bool uses_a1 = ctx->addr1 && ins->address->def == ctx->addr1->dsts[0];
+         if (!uses_a0 && !uses_a1)
+            continue;
+         if (!check_instr(ctx, notes, ins))
+            continue;
+         if (!best_addr || ins->serialno < best_addr->instr->serialno)
+            best_addr = n;
+      }
+      if (best_addr)
+         return best_addr->instr;
+   }
+
+   if (ctx->ir->sam_hoist_mode == 2 && ctx->remaining_tex > 0 &&
+       (ctx->sy_index - ctx->first_outstanding_sy_index) < 8) {
+      struct ir3_sched_node *best_sy = NULL;
+      unsigned best_d = UINT_MAX;
+      foreach_sched_node (n, &ctx->dag->heads) {
+         if (!is_sy_producer(n->instr) || should_defer(ctx, n->instr) ||
+             !check_instr(ctx, notes, n->instr))
+            continue;
+         unsigned d = node_delay(ctx, n);
+         if (!best_sy || d < best_d) { best_sy = n; best_d = d; }
+      }
+      if (best_sy)
+         return best_sy->instr;
+   }
+
+   {
+      static int s_fs_sam_hoist = -1;
+      if (s_fs_sam_hoist < 0) {
+         const char *hv = getenv("TU_FS_SAM_HOIST");
+         s_fs_sam_hoist = (hv && hv[0] >= '1' && hv[0] <= '3') ? (hv[0] - '0') : 0;
+      }
+      if (s_fs_sam_hoist >= 1 &&
+          ctx->ir->type == MESA_SHADER_FRAGMENT &&
+          !ctx->ir->cliff_pressure_mode &&
+          !ctx->block->in_early_preamble &&
+          ctx->remaining_tex > 0 &&
+          ctx->block_initial_tex <= 36 &&
+          ctx->block_initial_instrs <= 1600) {
+         int sy_cap = (s_fs_sam_hoist == 1) ? 4 : ((s_fs_sam_hoist == 2) ? 6 : 8);
+         if ((ctx->sy_index - ctx->first_outstanding_sy_index) < sy_cap) {
+            struct ir3_sched_node *best_sy = NULL;
+            foreach_sched_node (n, &ctx->dag->heads) {
+               if (!is_sy_producer(n->instr) ||
+                   writes_addr0(n->instr) || writes_addr1(n->instr) ||
+                   should_defer(ctx, n->instr) ||
+                   !check_instr(ctx, notes, n->instr))
+                  continue;
+               if (node_delay(ctx, n) == 0) {
+                  best_sy = n;
+                  break;
+               }
+            }
+            if (best_sy)
+               return best_sy->instr;
+         }
+      }
+   }
+
    chosen = choose_instr_dec(ctx, notes, true);
    if (chosen)
       return chosen->instr;
+
+   if (ctx->ir->sam_hoist_mode == 1 && ctx->remaining_tex > 0 &&
+       (ctx->sy_index - ctx->first_outstanding_sy_index) < 8) {
+      struct ir3_sched_node *best_sy = NULL;
+      unsigned best_d = UINT_MAX;
+      foreach_sched_node (n, &ctx->dag->heads) {
+         if (!is_sy_producer(n->instr) || should_defer(ctx, n->instr) ||
+             !check_instr(ctx, notes, n->instr))
+            continue;
+         unsigned d = node_delay(ctx, n);
+         if (!best_sy || d < best_d) { best_sy = n; best_d = d; }
+      }
+      if (best_sy)
+         return best_sy->instr;
+   }
+
+   {
+      static int s_sam_cluster = -1;
+      if (s_sam_cluster < 0) {
+         const char *v = getenv("TU_SAM_CLUSTER");
+         s_sam_cluster = (v && v[0] >= '1' && v[0] <= '4') ? (v[0] - '0') : 0;
+      }
+      bool stage_ok = (s_sam_cluster == 1 || s_sam_cluster == 2) ||
+         ((s_sam_cluster == 3 || s_sam_cluster == 4) && ctx->ir->type == MESA_SHADER_FRAGMENT);
+      if (s_sam_cluster >= 1 && stage_ok && !ctx->ir->cliff_pressure_mode &&
+          ctx->sy_delay > 0 && ctx->remaining_tex > 0 &&
+          (ctx->sy_index - ctx->first_outstanding_sy_index) < 4) {
+         /* First try clustering a ready independent sy producer (sam/isam/ldc) so
+          * multiple terrain/GBuffer fetches share ONE (sy) sync instead of serializing! */
+         struct ir3_sched_node *best_sy = NULL;
+         unsigned best_d = UINT_MAX;
+         foreach_sched_node (n, &ctx->dag->heads) {
+            if (!is_sy_producer(n->instr))
+               continue;
+            if (should_defer(ctx, n->instr))
+               continue;
+            if (!check_instr(ctx, notes, n->instr))
+               continue;
+            unsigned d = node_delay(ctx, n);
+            if (!best_sy || d < best_d) {
+               best_sy = n;
+               best_d = d;
+            }
+         }
+         if (best_sy)
+            return best_sy->instr;
+         /* In modes 2 & 3, also allow deferred inc (e.g. coord ALU unlocking next sam)
+          * before forcing an immediate (sy) stall! */
+         if (s_sam_cluster == 2 || s_sam_cluster == 3) {
+            chosen = choose_instr_inc(ctx, notes, true, true);
+            if (chosen)
+               return chosen->instr;
+         }
+      }
+   }
 
    chosen = choose_instr_dec(ctx, notes, false);
    if (chosen)
@@ -1158,7 +1491,12 @@ sched_node_add_deps(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
    /* NOTE that all inputs must be scheduled before a kill, so
     * mark these to be prioritized as well:
     */
-   if (is_kill_or_demote(instr) || is_input(instr)) {
+   static int s_bary_kp = -1;
+   if (s_bary_kp < 0) {
+      const char *bv = getenv("TU_BARY_SCHED");
+      s_bary_kp = bv ? atoi(bv) : 0;
+   }
+   if (is_kill_or_demote(instr) || (is_input(instr) && !(s_bary_kp & 2))) {
       mark_kill_path(instr);
    }
 
@@ -1220,6 +1558,12 @@ sched_dag_destroy(struct ir3_sched_ctx *ctx)
 static void
 sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
 {
+   if (ctx->ir && ctx->ir->cliff_block_thresh > 0 &&
+       block->peak_full_pressure <= ctx->ir->cliff_block_thresh) {
+      foreach_instr (instr, &block->instr_list)
+         instr->flags |= IR3_INSTR_MARK;
+      return;
+   }
    ctx->block = block;
 
    /* addr writes are per-block: */
@@ -1247,12 +1591,15 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
 
    ctx->remaining_kills = 0;
    ctx->remaining_tex = 0;
+   ctx->block_initial_instrs = 0;
    foreach_instr_safe (instr, &ctx->unscheduled_list) {
+      ctx->block_initial_instrs++;
       if (is_kill_or_demote(instr))
          ctx->remaining_kills++;
       if (is_sy_producer(instr))
          ctx->remaining_tex++;
    }
+   ctx->block_initial_tex = ctx->remaining_tex;
 
    /* First schedule all meta:input and meta:phi instructions, followed by
     * tex-prefetch.  We want all of the instructions that load values into
@@ -1302,15 +1649,43 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
           * by cloning the instruction that wrote that reg:
           */
          if (notes.addr0_conflict) {
-            split_addr(ctx, &ctx->addr0, ir->a0_users, ir->a0_users_count);
+            if (ir->cliff_pressure_mode >= 1 || ir->sam_hoist_mode >= 1) {
+               ctx->error = true;
+               sched_dag_destroy(ctx);
+               if (terminator)
+                  list_addtail(&terminator->node, &block->instr_list);
+               return;
+            }
+            ir->cliff_split_happened = true;
+            if (!split_addr(ctx, &ctx->addr0, ir->a0_users, ir->a0_users_count)) {
+               sched_dag_destroy(ctx);
+               if (terminator)
+                  list_addtail(&terminator->node, &block->instr_list);
+               return;
+            }
          } else if (notes.addr1_conflict) {
-            split_addr(ctx, &ctx->addr1, ir->a1_users, ir->a1_users_count);
+            if (ir->cliff_pressure_mode >= 1 || ir->sam_hoist_mode >= 1) {
+               ctx->error = true;
+               sched_dag_destroy(ctx);
+               if (terminator)
+                  list_addtail(&terminator->node, &block->instr_list);
+               return;
+            }
+            ir->cliff_split_happened = true;
+            if (!split_addr(ctx, &ctx->addr1, ir->a1_users, ir->a1_users_count)) {
+               sched_dag_destroy(ctx);
+               if (terminator)
+                  list_addtail(&terminator->node, &block->instr_list);
+               return;
+            }
          } else {
             d("unscheduled_list:\n");
             foreach_instr (instr, &ctx->unscheduled_list)
                di(instr, "unscheduled: ");
-            assert(0);
             ctx->error = true;
+            sched_dag_destroy(ctx);
+            if (terminator)
+               list_addtail(&terminator->node, &block->instr_list);
             return;
          }
       }
@@ -1342,6 +1717,8 @@ ir3_sched(struct ir3 *ir)
 
    foreach_block (block, &ir->block_list) {
       sched_block(ctx, block);
+      if (ctx->error)
+         break;
    }
 
    int ret = ctx->error ? -1 : 0;

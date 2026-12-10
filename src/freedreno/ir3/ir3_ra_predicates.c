@@ -433,6 +433,137 @@ ra_block(struct ra_predicates_ctx *ctx, struct ir3_block *block)
    return 0;
 }
 
+static unsigned
+pons_v123_rap_bits(void)
+{
+   static int s = -1;
+   if (s < 0) {
+      const char *v = getenv("TU_V123_CLOTH");
+      s = (v && v[0]) ? atoi(v) : 0;
+   }
+   return (unsigned)s;
+}
+
+static bool
+pons_v123_in_loop(struct ir3_block *b, unsigned first, unsigned last)
+{
+   return b->index >= first && b->index <= last;
+}
+
+/* PONS v123 (TU_V123_CLOTH & 1): a loop header inherits every predicate that
+ * is live-out of the preheader in a register.  If such a predicate is only
+ * live THROUGH the loop (no use inside it) but the loop itself needs the
+ * register, the def gets spilled inside the loop and then rematerialized
+ * (cmps) on every back edge to satisfy the header's live-in contract, i.e.
+ * one extra instruction per iteration.  Drop just enough of those
+ * live-through defs from the header's live-in set; their next use after the
+ * loop reloads them once instead.  Exact: reload == clone of the defining
+ * compare at the use (the existing mechanism).
+ */
+static void
+pons_v123_drop_live_through(struct ra_predicates_ctx *ctx,
+                            struct ir3_block *block,
+                            struct block_liveness *live)
+{
+   unsigned first = block->index, last = 0;
+   bool header = false;
+   for (unsigned i = 0; i < block->predecessors_count; i++) {
+      struct ir3_block *p = block->predecessors[i];
+      if (p->index >= block->index) {
+         header = true;
+         last = MAX2(last, p->index);
+      }
+   }
+   if (!header)
+      return;
+
+   unsigned n_live = 0;
+   for (unsigned r = 0; r < ctx->num_regs; r++) {
+      if (live->live_defs[r].def)
+         n_live++;
+   }
+   if (!n_live)
+      return;
+
+   /* Max number of simultaneously live predicates defined inside the loop. */
+   unsigned ndefs = ctx->liveness->definitions_count;
+   BITSET_WORD *set = rzalloc_array(ctx, BITSET_WORD, BITSET_WORDS(ndefs));
+   unsigned k = 0;
+   foreach_block (b, &ctx->ir->block_list) {
+      if (!pons_v123_in_loop(b, first, last))
+         continue;
+      unsigned cnt = 0;
+      for (unsigned d = 1; d < ndefs; d++) {
+         struct ir3_register *def = ctx->liveness->definitions[d];
+         bool on = def && BITSET_TEST(ctx->liveness->live_out[b->index], d) &&
+                   pons_v123_in_loop(def->instr->block, first, last);
+         if (on) {
+            BITSET_SET(set, d);
+            cnt++;
+         } else {
+            BITSET_CLEAR(set, d);
+         }
+      }
+      k = MAX2(k, cnt);
+      foreach_instr_rev (instr, &b->instr_list) {
+         foreach_dst (dst, instr) {
+            if (ra_reg_is_predicate(dst) && dst->name && BITSET_TEST(set, dst->name)) {
+               BITSET_CLEAR(set, dst->name);
+               cnt--;
+            }
+         }
+         foreach_src_n (src, n, instr) {
+            if (!is_predicate_use(instr, n) || !src->def)
+               continue;
+            struct ir3_register *def = src->def;
+            if (def->name && !BITSET_TEST(set, def->name) &&
+                pons_v123_in_loop(def->instr->block, first, last)) {
+               BITSET_SET(set, def->name);
+               cnt++;
+            }
+         }
+         k = MAX2(k, cnt);
+      }
+   }
+   ralloc_free(set);
+
+   if (k == 0 || n_live + k <= ctx->num_regs)
+      return;
+   unsigned drop = n_live + k - ctx->num_regs;
+
+   while (drop > 0) {
+      int best = -1;
+      unsigned best_ip = 0;
+      for (unsigned r = 0; r < ctx->num_regs; r++) {
+         struct ir3_register *def = live->live_defs[r].def;
+         if (!def)
+            continue;
+         bool used_in_loop = false;
+         unsigned next_ip = UINT32_MAX;
+         foreach_ssa_use (use, def->instr) {
+            if (pons_v123_in_loop(use->block, first, last)) {
+               used_in_loop = true;
+               break;
+            }
+            if (use->ip > block->start_ip)
+               next_ip = MIN2(next_ip, use->ip);
+         }
+         if (used_in_loop)
+            continue;
+         if (best < 0 || next_ip > best_ip) {
+            best = r;
+            best_ip = next_ip;
+         }
+      }
+      if (best < 0)
+         break;
+      live->live_defs[best].def = NULL;
+      live->live_defs[best].reloaded_def = NULL;
+      live->live_defs[best].killed = false;
+      drop--;
+   }
+}
+
 /* Propagate live-out defs of a block's predecessors to the block's live-in
  * defs. This takes the intersection of all predecessors live-out defs. That is,
  * a def will be live-in if it's live-out in the same register in all
@@ -479,6 +610,9 @@ init_block_liveness(struct ra_predicates_ctx *ctx, struct ir3_block *block)
          }
       }
    }
+
+   if (pons_v123_rap_bits() & 1)
+      pons_v123_drop_live_through(ctx, block, live);
 
    live->live_in_defs = rzalloc_array(ctx, struct live_def, ctx->num_regs);
    memcpy(live->live_in_defs, live->live_defs,

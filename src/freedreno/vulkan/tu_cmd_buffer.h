@@ -360,6 +360,10 @@ struct tu_render_pass_state
    bool read_only_input_attachments;
 
    uint32_t drawcall_count;
+   char pons_top_fs[20];
+   uint32_t pons_max_fs_dwords;
+   uint32_t pons_first_fs_dwords;
+   uint32_t pons_a2c_draws;
 
    /* A calculated "draw cost" value for renderpass, which tries to
     * estimate the bandwidth-per-sample of all the draws according
@@ -493,6 +497,14 @@ typedef char tu_blake3_str[BLAKE3_HEX_LEN];
 struct tu_cmd_state
 {
    uint32_t dirty;
+   bool cs_pipeline_dirty;
+   bool transfer_ccu_dirty;
+   bool buf_transfer_ccu_dirty;
+   bool cs_buf_uche_dirty;
+   bool pending_r2d_inval;
+   bool wf_in_rp;
+   bool wf_in_end_flush;
+   uint64_t wf_cmd_iova1;
 
    struct tu_shader *shaders[MESA_SHADER_STAGES];
 
@@ -710,6 +722,20 @@ struct tu_cb_control_point {
    uint32_t original_value;
 };
 
+/* PONS v129b: the first descriptor (or set) a read scan counted, and the
+ * draw / dispatch it belonged to (C2 RESTORED log) */
+struct pons_touch_hit {
+   uint8_t kind;   /* 0 none, 1 image descriptor in range, 2 set not CPU-readable,
+                    * 3 MUTABLE binding, 4 more than 4096 image descriptors */
+   uint8_t set, region;
+   uint16_t binding;
+   uint32_t elem, hw, w, h, draw;
+   uint64_t va;
+   const char *type;
+   char fs[48];
+   char blake3[16];
+};
+
 struct tu_cmd_buffer
 {
    struct vk_command_buffer vk;
@@ -768,6 +794,7 @@ struct tu_cmd_buffer
    struct tu_framebuffer dynamic_framebuffer;
 
    struct tu_cs cs;
+   struct tu_cs lpac_cs;
    struct tu_cs draw_cs;
    struct tu_cs tile_store_cs;
    struct tu_cs draw_epilogue_cs;
@@ -804,6 +831,183 @@ struct tu_cmd_buffer
    struct util_dynarray msrtss_depth_temporaries;
 
    uint32_t vsc_draw_strm_pitch;
+
+   /* PONS v119: LPAC leading pure-compute recording & Post-FX split tracking */
+   struct tu_shader *lpac_bound_shader;
+   uint32_t lpac_dispatches;
+   uint32_t lpac_copy_ops;
+   uint64_t lpac_total_wgs;
+   uint32_t postfx_split_entry;
+   bool lpac_active;
+   bool lpac_started;
+   bool lpac_sealed;
+
+   /* PONS v122 C1 (TU_FUSE_CAS): CAS -> tonemap fusion, per command buffer */
+   struct {
+      /* primary: the CAS dispatch recorded under a host-patchable predicate */
+      bool armed, decided, rp_seen, rp_ok;
+      uint64_t seq;
+      uint32_t *run_val;            /* CP_REG_TEST(PRED_UPDATE) value dword */
+      uint32_t *cs_mark;            /* cmd->cs.cur right after the dispatch */
+      uint32_t cs_mark_entries;
+      uint32_t W, H;
+      const char *why;
+      /* secondary: tonemap draw recorded as orig + fused regions */
+      bool has_variant;
+      uint8_t variant;
+      uint64_t claim_seq;
+      /* PONS v126: where that FS reads u0 (G2 key), layout it was built for */
+      uint8_t tex_set, lay_indep;
+      uint16_t tex_desc;
+      /* primary: G2 (TU_FUSE_CAS=9) */
+      struct tu_cmd_buffer *g2_sec;
+      uint32_t g2_sample;
+      uint8_t force;                /* internal executes: 1 = orig, 2 = fused */
+      const char *btw[8];
+      uint32_t nbtw;
+   } pons_c1;
+
+   /* PONS v127 C2 (TU_FUSE_BLOOM): bloom upsample -> bloom composite fusion */
+   struct {
+      /* primary: shape of the current render pass */
+      const char *cur_why;
+      uint32_t cur_w, cur_h;
+      uint64_t cur_va;
+      uint64_t cur_lo, cur_hi;      /* PONS v129 C2h: its RT image range */
+      /* primary: the producer draw under a host-patchable predicate */
+      bool armed, decided, prod_ended, rp_seen, rp_ok;
+      uint64_t seq;
+      uint32_t *prod_val;           /* CP_REG_TEST(PRED_UPDATE) value dword */
+      uint32_t W, H;
+      const char *why;
+      const char *btw[8];
+      uint32_t nbtw;
+      /* secondary: producer draw region; PONS v127c: the iova of every
+       * descriptor set its FS reads (prod_mask), and its layout */
+      bool has_prod, prod_indep;
+      uint32_t prod_w, prod_h;
+      uint32_t prod_mask;
+      uint64_t prod_set_iova[MAX_SETS], prod_id;
+      uint64_t prod_vs_fp;          /* PONS v127c: its VS, pons_c2_vs_fp() */
+      /* secondary: consumer orig + fused (+ probe) regions; PONS v127c:
+       * + the claimed producer's layout and sets (G2 key) */
+      bool has_cons, has_probe, lay_indep, claim_prod_indep;
+      uint8_t tex_set, claim_prod_mask;
+      uint16_t tex_desc;
+      uint64_t claim_seq;
+      /* primary: G2 (TU_FUSE_BLOOM=9) */
+      struct tu_cmd_buffer *g2_sec;
+      uint32_t g2_sample;
+      uint8_t force;                /* internal executes: 1 orig, 2 fused, 3 probe */
+      /* PONS v129 C2h: primary, mode-2 skip slot: the skipped producer's
+       * predicate value dword, its original value, its RT image range
+       * (arm_*: the armed producer's RT range) */
+      bool skip_on;
+      uint32_t *skip_val;
+      uint32_t skip_orig;
+      uint64_t skip_seq, skip_lo, skip_hi, arm_lo, arm_hi;
+      /* any: draws scanned against the watched producer RT (s_c2a.watch_*),
+       * a consumer draw kept plain that samples it (plain_seq) */
+      bool sk_mixed, plain_claimed;
+      uint32_t sk_hits, sk_unscanned;
+      uint64_t sk_seq, plain_seq;
+      /* PONS v129b: the first draw that counted as a read of the watched RT,
+       * the first draw scanned (both for the RESTORED log), the skipped RT's
+       * size; the graphics slots a fusion region binds by raw iova (bit per
+       * set, only inside pons_fuse_emit_fused_region_n: not scanned) */
+      struct pons_touch_hit sk_hit;
+      char sk_first[72];
+      uint32_t skip_w, skip_h;
+      uint32_t fuse_raw;
+      /* PONS v129c: sets bound through descriptor buffers in this recording
+       * (graphics [0], compute [1]): not CPU-readable */
+      uint32_t dbuf_mask[2];
+   } pons_c2;
+
+   /* PONS v130 C2b (TU_FUSE_MB): MB#2 (fs.98748a8e) spliced into C2's fused
+    * bloom composite, c2b.md */
+   struct {
+      /* primary: the armed MB producer (predicate value dword), its RT image
+       * range, its inputs (image descriptor base addresses), the window */
+      bool armed, decided, ended;
+      uint64_t seq;
+      uint32_t *prod_val;
+      uint32_t W, H, nrp, nin;
+      uint64_t arm_lo, arm_hi;
+      uint64_t in_va[16];
+      const char *why;              /* first reason the window broke */
+      /* secondary: the MB producer region (+ its sets and inputs) */
+      bool has_prod, prod_indep, in_ok;
+      uint32_t prod_w, prod_h, prod_mask, snin;
+      uint64_t prod_set_iova[MAX_SETS], prod_id, prod_vs_fp;
+      uint64_t sin_va[16];
+      /* secondary: draws whose FS is not the bloom upsample (window) */
+      uint32_t oth_draws;
+      /* secondary: consumer FUSED_MB (+ PROBE_MB) regions */
+      bool cons_mb, mb_probe;
+      uint8_t mb_set;
+      uint16_t mb_desc;
+      uint64_t claim_seq;
+      /* primary: mode-2 MB skip, on C2h's slot (only while pons_c2.skip_on) */
+      bool skip_on;
+      uint32_t *skip_val;
+      uint32_t skip_orig;
+      uint64_t skip_seq, skip_lo, skip_hi;
+      /* any: draws that read the second watched range (s_c2a.watch_*2) */
+      uint32_t sk_hits;
+      uint64_t plain_seq;
+   } pons_c2b;
+
+   /* PONS v128 C4 (TU_FUSE_COPY): 1:1 copy (fs.7757ee30) elision, c4_howto.md */
+   struct {
+      /* primary: shape of the current render pass */
+      const char *cur_why;
+      uint32_t cur_w, cur_h;
+      uint64_t cur_va, cur_lo, cur_hi;
+      bool cur_r11;                 /* the current pass writes the armed copy RT */
+      /* primary: the armed copy (its draw under a host-patchable predicate) */
+      bool armed, decided, r0_dirty, unsafe;
+      const char *why, *unsafe_tag;
+      uint32_t nfused, nplain;
+      uint64_t seq;
+      uint32_t *copy_val;           /* CP_REG_TEST(PRED_UPDATE) value dword */
+      uint64_t dst_va, dst_lo, dst_hi;
+      uint32_t W, H;
+      /* secondary: copy region (+ G2 probe) / primary: the armed source view */
+      bool has_copy, has_probe;
+      uint32_t copy_w, copy_h;
+      uint64_t src_va;
+      uint32_t src_desc[16];
+      /* secondary: reader orig + fused regions */
+      bool has_reader;
+      uint64_t claim_seq;
+      uint8_t rd_set;
+      uint16_t rd_desc;
+      /* any: draws recorded outside C4 regions, checked against the copy RT */
+      bool in_region, scan_mixed;
+      uint64_t scan_seq;
+      uint32_t n_unscanned, n_plain;
+      /* PONS v129c: the first plain read (secondary), the KEPT reason text
+       * with the reader's details (primary) */
+      struct pons_touch_hit plain_hit;
+      char why_buf[384];
+      /* primary: G2 (TU_FUSE_COPY=9) */
+      struct tu_cmd_buffer *g2_sec;
+      uint32_t g2_sample, g2_reader_sample;
+      uint8_t g2_kind;
+      uint8_t force;                /* internal executes: 1 orig/copy, 2 fused, 3 probe */
+   } pons_c4;
+   /* PONS v129 C2h: the bound graphics pipeline, for its static blend state */
+   const struct tu_pipeline *pons_gfx_pipeline;
+   uint32_t lpac_post_seal_disp;
+   uint64_t lpac_post_seal_wgs;
+   uintptr_t lpac_seal_ra;
+   uint32_t lpac_ts_ops;
+   const char *lpac_trace[96];
+   uint16_t lpac_trace_rep[96];
+   uint8_t lpac_trace_len;
+   bool lpac_trace_done;
+   bool has_3d_scene_depth_rp;
    uint32_t vsc_prim_strm_pitch;
    uint32_t vsc_draw_strm_offset, vsc_draw_strm_size_offset;
    uint32_t vsc_prim_strm_offset, vsc_state_offset;
@@ -911,6 +1115,65 @@ tu_emit_event_write(struct tu_cmd_buffer *cmd,
                     struct tu_cs *cs,
                     enum fd_gpu_event event);
 
+static inline int
+pons_cs_copy_buf_mode(void)
+{
+   static int en = -1;
+   if (__builtin_expect(en < 0, 0)) {
+      const char *v = getenv("TU_CS_COPY_BUF");
+      en = (v && v[0] >= '1' && v[0] <= '3') ? (v[0] - '0') : 0;
+   }
+   return en;
+}
+
+static inline bool
+pons_cs_copy_buf_enabled(void)
+{
+   return pons_cs_copy_buf_mode() >= 1;
+}
+
+enum pons_r2d_op {
+   PONS_R2D_COPY_IMG = 0,
+   PONS_R2D_CLEAR_COLOR,
+   PONS_R2D_CLEAR_DEPTH,
+   PONS_R2D_COPY_BUF2IMG,
+   PONS_R2D_COPY_IMG2BUF,
+   PONS_R2D_BLIT_IMG,
+   PONS_R2D_RESOLVE_IMG,
+   PONS_R2D_COPY_BUF_CS,
+   PONS_R2D_COPY_BUF_R2D,
+   PONS_R2D_FILL_BUF_CS,
+   PONS_R2D_FILL_BUF_R2D,
+   PONS_R2D_RUN_R2D,
+   PONS_R2D_RUN_R3D,
+   PONS_R2D_SUBMIT,
+   PONS_R2D_CMDBUF_END,
+   PONS_R2D_OP_COUNT,
+};
+void pons_r2d_audit_add(enum pons_r2d_op op, uint64_t pixels_or_bytes);
+
+enum pons_wf_op {
+   PONS_WF_CMDBUF = 0,
+   PONS_WF_RENDER_PASS,
+   PONS_WF_DISPATCH,
+   PONS_WF_COPY_IMG,
+   PONS_WF_BLIT_IMG,
+   PONS_WF_CLEAR_COLOR,
+   PONS_WF_COPY_BUF2IMG,
+   PONS_WF_COPY_IMG2BUF,
+   PONS_WF_COPY_BUF_CS,
+   PONS_WF_LRZ_CLEAR,
+   PONS_WF_BARRIER,
+   PONS_WF_END_FLUSH,
+   PONS_WF_OP_COUNT,
+};
+bool pons_wf_enabled(void);
+void pons_wf_mark_battle_frame(void);
+bool pons_wf_alloc(struct tu_device *dev, enum pons_wf_op op, uint32_t tag, uint32_t aux,
+                   uint64_t *out_iova0, uint64_t *out_iova1);
+void pons_wf_note_submit(void);
+void pons_wf_note_c1d0_fs(const char *fs_name);
+
 template <chip CHIP>
 void
 tu_flush_for_access(struct tu_cache_state *cache,
@@ -975,6 +1238,49 @@ struct tu_vis_stream_patchpoint_cs {
    struct tu_suballoc_bo cs_bo;
    struct tu_suballoc_bo fence_bo;
 };
+
+void tu_lpac_seal(struct tu_cmd_buffer *cmd);
+void pons_lpac_trace(struct tu_cmd_buffer *cmd, const char *tag);
+/* PONS v127b: record ops for the C1/C2 fusion guards whenever a fusion is
+ * armed and undecided, not only when TU_LPAC_LOG is on. */
+#define PONS_FUSE_WATCH(c) (pons_lpac_log_enabled() || \
+   ((c)->pons_c1.armed && !(c)->pons_c1.decided) || \
+   ((c)->pons_c2.armed && !(c)->pons_c2.decided) || \
+   ((c)->pons_c4.armed && !(c)->pons_c4.decided) || \
+   ((c)->pons_c2b.armed && !(c)->pons_c2b.decided) || \
+   (c)->pons_c2.skip_on)   /* PONS v128 C4; PONS v129 C2h: skipped producer RT;
+                            * PONS v130 C2b: MB#2 armed */
+/* PONS v130 C2b: commands recorded between MB#2's pass and the consumer */
+void pons_c2b_on_op(struct tu_cmd_buffer *cmd, const char *tag);
+/* PONS v128 C4: commands / image transfers recorded while a copy is armed */
+void pons_c4_on_op(struct tu_cmd_buffer *cmd, const char *tag);
+void pons_c4_on_xfer(struct tu_cmd_buffer *cmd, const struct tu_image *src,
+                     const struct tu_image *dst);
+/* PONS v129 C2h: the same while a skipped C2 producer's RT is watched */
+void pons_c2h_on_op(struct tu_cmd_buffer *cmd, const char *tag);
+void pons_c2h_on_xfer(struct tu_cmd_buffer *cmd, const char *op,
+                      const struct tu_image *src, const struct tu_image *dst);
+void pons_lpac_trace_print(struct tu_cmd_buffer *cmd, unsigned sub, unsigned cb);
+
+/* PONS v121 G1: TU_RES_TRACE=1 resource-identity trace (tu_cmd_buffer.cc).
+ * pons_rt_flag: -1 = not read yet, 0 = off, 1 = on. */
+extern int pons_rt_flag;
+int pons_rt_init_flag(void);
+static inline bool
+pons_rt_on(void)
+{
+   int f = pons_rt_flag;
+   if (__builtin_expect(f == 0, 1))
+      return false;
+   return f > 0 || pons_rt_init_flag() > 0;
+}
+void pons_rt_img_bind(const struct tu_image *image);
+void pons_rt_img_unbind(const struct tu_image *image);
+void pons_rt_xfer(struct tu_cmd_buffer *cmd, const char *op,
+                  const struct tu_image *src, const struct tu_image *dst);
+const char *pons_barrier_tag(const VkDependencyInfo *dep);
+struct tu_cs *tu_lpac_acquire_cs(struct tu_cmd_buffer *cmd);
+void tu_lpac_emit_flushes(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
 
 void
 tu_barrier(struct tu_cmd_buffer *cmd,

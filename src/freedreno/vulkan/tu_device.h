@@ -39,7 +39,7 @@
 #define TU_BORDER_COLOR_COUNT 4096
 #define TU_BORDER_COLOR_BUILTIN 6
 
-#define TU_BLIT_SHADER_SIZE 4096
+#define TU_BLIT_SHADER_SIZE 6144
 
 /* extra space in vsc draw/prim streams */
 #define VSC_PAD 0x40
@@ -59,6 +59,9 @@ enum global_shader {
    GLOBAL_SH_FS_RESOLVE_MS8,
    GLOBAL_SH_FS_CLEAR0,
    GLOBAL_SH_FS_CLEAR_MAX = GLOBAL_SH_FS_CLEAR0 + MAX_RTS,
+   GLOBAL_SH_CS_COPY_BUF_16,
+   GLOBAL_SH_CS_COPY_BUF_4,
+   GLOBAL_SH_CS_FILL_BUF_4,
    GLOBAL_SH_COUNT,
 };
 
@@ -320,6 +323,11 @@ struct tu_device
 
    struct ir3_compiler *compiler;
 
+   /* PONS v88: tracks whether any VK_*_CREATE_SPARSE_ALIASED_BIT resource was
+    * actually created on this device (avoids UCHE_INCOHERENT barrier flushes when
+    * DXVK enables sparseResidencyAliased on a8xx without using sparse resources). */
+   bool has_sparse_aliased_resource;
+
    /* Backup in-memory cache to be used if the app doesn't provide one */
    struct vk_pipeline_cache *mem_cache;
 
@@ -471,6 +479,7 @@ struct tu_device
 #endif
 
    uint32_t submit_count;
+   uint32_t lpac_frame_stage;
 
    /* Address space and global fault count for this local_fd with DRM backend */
    uint64_t fault_count;
@@ -503,6 +512,21 @@ struct tu_device
    /* Monotonically increasing counter assigned to each tu_image at creation. */
    uint64_t next_image_id;
 };
+
+static inline bool
+tu_device_has_sparse_aliasing(const struct tu_device *dev)
+{
+   static int s_lazy = -1;
+   if (s_lazy < 0) {
+      const char *v = getenv("TU_LAZY_SPARSE_ALIAS");
+      s_lazy = (v && v[0] == '0') ? 0 : 1;
+   }
+   if (!dev->vk.enabled_features.sparseResidencyAliased)
+      return false;
+   if (!s_lazy)
+      return true;
+   return p_atomic_read_relaxed(&dev->has_sparse_aliased_resource);
+}
 VK_DEFINE_HANDLE_CASTS(tu_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 
 template <chip_range_support>
