@@ -1,13 +1,15 @@
 # tedin7/mesa-turnip-a8xx — Mesa 27 Turnip + ir3 Adreno 830 (a8xx) Research Fork
 
 > **Not official — see [Mesa upstream (freedesktop.org)](https://gitlab.freedesktop.org/mesa/mesa).**
-> This repository publishes our AI-assisted, silicon-verified Turnip + ir3 optimizations for Qualcomm Adreno 830 (Snapdragon 8 Elite / OnePlus Pad 3, Android 16, no root), running native 3392×2400 Mount & Blade II: Bannerlord (1,130 agents, PC Very High, 100% lossless).
+> This repository publishes our AI-assisted, silicon-verified Turnip + ir3 optimizations for Qualcomm Adreno 830 (Snapdragon 8 Elite / OnePlus Pad 3, Android 16, no root), running native 3392×2400 Mount & Blade II: Bannerlord (1,130 agents, PC Very High).
 >
-> **Why no upstream MR on freedesktop.org?** We respect Mesa's contribution policy restricting AI-generated merge requests. Everything here is env-gated (default OFF), verified against a 1,262-shader corpus (`0` errors, `0` spills) and hardware `0-diff` bit-exact GPU gates, and published cleanly on our own fork so any human maintainer can inspect or cherry-pick the general fixes.
+> **Why no upstream MR on freedesktop.org?** We respect Mesa's contribution policy restricting AI-generated merge requests. Everything here is env-gated (default OFF), verified against a 1,262-shader corpus (`0` errors, `0` spills) and per-pass hardware bit-exact GPU gates on sampled frames, and published cleanly on our own fork so any human maintainer can inspect or cherry-pick the general fixes.
 
-## Headline Verified Results (OnePlus Pad 3 · Adreno 830 · 100% Lossless)
-- **Native 3392×2400 · 1,130 agents (v135 + DXVK v18 WR):** **14.18 / 14.12 avg GPU FPS · 548 / 548 frames in 45s** (+40.9% frames vs v87 baseline 389 fr; **> 566 MB/frame DRAM traffic eliminated with 0/8,140,800 pixel diffs**!).
-- **1280×904 (v82 WR):** **60.94 avg GPU FPS · 2,235 frames in 45s** (+27.8% vs stock Turnip, **+270 frames ahead of Qualcomm's closed-source Vulkan driver**).
+> **Correction (2026-12-10): black grass, now fixed.** A full-frame check late in the battle showed some grass rendering black with colour speckles on this fork (up to ~4% near-black pixels vs ~0.4% on stock). The per-pass checks above did not cover it. An on-device bisect traced it to `ir3_nir_opt_cs_identities` (`TU_CS_OPT` bits 0/1/2/4), which was validated on compute shaders only but also ran on fragment shaders. `pons-patches/v137_cs_identities_compute_only.patch` restricts it to compute: grass is clean again, at the same speed (14.1 avg GPU FPS at 3392×2400, interleaved A/B). Measured 25 s battles, stock Turnip → this fork: **1920×1080 22.7 → 33.3** and **2560×1440 14.1 → 23.8** avg GPU FPS.
+
+## Headline Verified Results (OnePlus Pad 3 · Adreno 830)
+- **Native 3392×2400 · 1,130 agents (v135 + DXVK v18 WR):** **14.18 / 14.12 avg GPU FPS · 548 / 548 frames in 45s** (+40.9% frames vs v87 baseline 389 fr; **> 566 MB/frame DRAM traffic eliminated**; each fusion bit-exact in per-pass checks on sampled frames).
+- **1280×904 (v82 WR):** **60.94 avg GPU FPS · 2,235 frames in 45s** (+27.8% vs stock Turnip). *Qualcomm's closed driver is not a valid comparison: in our Wine + DXVK stack it renders the terrain black, so its FPS are not comparable.*
 
 ## 1. General Upstream-Relevant Turnip / ir3 / Android 16 Fixes (Default OFF)
 1. **Android 16 SnapAlloc AHB UBWC Detection (`TU_AHB_UBWC_FIX=1`, `src/util/u_gralloc/u_gralloc_fallback.c`):**
@@ -21,7 +23,7 @@
 5. **KGSL LPAC Async Compute Reference (`TU_LPAC=2 TU_LPAC_V2=1 TU_LPAC_CLOTH=1`):**
    - Fixes 4 KGSL LPAC `-EDEADLK` / UAF bugs (empty-GFX `CP_NOP` IB preserving `wait_lpac`, forwarded `vk_submit->waits`, `CCHE_INVALIDATE` + `SP_CS_BINDLESS_INVALIDATE`, `route_copy=0`) and verifies 238/238 zero-fault Cloth+Skinning hardware async offloads on Adreno 830 (kept OFF by default: thermal/SP sharing yields ~0 net wall-clock gain once Post-FX is shrunk).
 
-## 2. Bit-Exact Pass Fusions (Hardware G2 Verified `0` Diff Pixels, Default OFF)
+## 2. Pass Fusions (Per-Pass Hardware Bit-Exact Checks on Sampled Frames, Default OFF)
 | Env Flag | Fusion / Mechanism | DRAM Cut / Frame | Hardware G2 Proof |
 |---|---|---:|---|
 | `TU_FUSE_CAS=2` | C1: CAS `0547_cs` -> Tonemap `0548_fs` | 130.3 MB | **88/88 EXACT** (0/8.14M px) |
