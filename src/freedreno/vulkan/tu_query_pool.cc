@@ -962,7 +962,8 @@ tu_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
                            VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
-   if (!cmdbuf->lpac_sealed) tu_lpac_seal(cmdbuf); pons_lpac_trace(cmdbuf, __func__);
+   if (!cmdbuf->lpac_sealed) tu_lpac_seal_why(cmdbuf, "CopyQueryPoolResults"); pons_lpac_trace(cmdbuf, __func__);
+   cmdbuf->lpac_has_gfx_buf_write = true;
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
    struct tu_cs *cs = &cmdbuf->cs;
@@ -1061,7 +1062,7 @@ tu_CmdResetQueryPool(VkCommandBuffer commandBuffer,
                      uint32_t queryCount)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
-   if (!cmdbuf->lpac_sealed) tu_lpac_seal(cmdbuf); pons_lpac_trace(cmdbuf, __func__);
+   if (!cmdbuf->lpac_sealed) tu_lpac_seal_why(cmdbuf, "ResetQueryPool"); pons_lpac_trace(cmdbuf, __func__);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
 
    switch (pool->vk.query_type) {
@@ -1471,9 +1472,17 @@ tu_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
                            uint32_t index)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
-   if (!cmdbuf->lpac_sealed) tu_lpac_seal(cmdbuf);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
+   /* PONS v135: Stage 2 (TU_LPAC_CLOTH=1) — keep PIPELINE_STATISTICS queries on
+    * GFX cmd->cs (emit_begin_stat_query uses GFX-only counter/pred packets and
+    * NEVER emits on lpac_cs) without sealing lpac_cs. All other query types seal. */
+   if (pons_lpac_cloth() && cmdbuf->lpac_active && !cmdbuf->lpac_sealed &&
+       !cmdbuf->state.pass && pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      cmdbuf->lpac_has_gfx_side_ops = true;
+   } else if (!cmdbuf->lpac_sealed) {
+      tu_lpac_seal_why(cmdbuf, "BeginQuery");
+   }
    if (__builtin_expect(!pons_lpac_log_enabled() && PONS_FUSE_WATCH(cmdbuf), 0))
       pons_lpac_trace(cmdbuf, "tu_CmdBeginQueryIndexedEXT");
    if (__builtin_expect(pons_lpac_log_enabled(), 0)) {
@@ -2262,9 +2271,15 @@ tu_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
                          uint32_t index)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmdbuf, commandBuffer);
-   if (!cmdbuf->lpac_sealed) tu_lpac_seal(cmdbuf); pons_lpac_trace(cmdbuf, __func__);
    VK_FROM_HANDLE(tu_query_pool, pool, queryPool);
    assert(query < pool->size);
+   if (pons_lpac_cloth() && cmdbuf->lpac_active && !cmdbuf->lpac_sealed &&
+       !cmdbuf->state.pass && pool->vk.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+      cmdbuf->lpac_has_gfx_side_ops = true;
+   } else if (!cmdbuf->lpac_sealed) {
+      tu_lpac_seal_why(cmdbuf, "EndQuery");
+   }
+   pons_lpac_trace(cmdbuf, __func__);
 
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
@@ -2328,7 +2343,7 @@ tu_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          cmd->lpac_ts_ops++;
          return;
       }
-      tu_lpac_seal(cmd);
+      tu_lpac_seal_why(cmd, "WriteTimestamp2");
    }
 
    /* Inside a render pass, just write the timestamp multiple times so that

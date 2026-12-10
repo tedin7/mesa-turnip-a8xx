@@ -179,6 +179,7 @@ struct tu_knl {
    VkResult (*lpac_submit)(struct tu_queue *queue,
                            const struct tu_cs_entry *entries,
                            unsigned num_entries,
+                           struct vk_sync_wait *waits, uint32_t wait_count,
                            bool wait_gfx, uint32_t wait_gfx_ts,
                            uint32_t *out_lpac_ts);
    VkResult (*gfx_submit_with_lpac_wait)(struct tu_queue *queue, void *_submit,

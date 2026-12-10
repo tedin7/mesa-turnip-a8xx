@@ -1908,6 +1908,9 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
     * tu_compile_shaders, which refills nir[] with NIR that it frees. */
    const bool pons_c4_copy_fs = __builtin_expect(pons_c4_mode() != 0, 0) &&
       pons_c4_is_copy_fs(stage_infos[MESA_SHADER_FRAGMENT], nir[MESA_SHADER_FRAGMENT]);
+   /* PONS v131 C5: tag fs.035d5a95cdab (SSR copy producer); zero shader edits. */
+   const bool pons_c5_ssr_fs = __builtin_expect(pons_c5_mode() != 0, 0) &&
+      pons_c5_is_ssr_fs(stage_infos[MESA_SHADER_FRAGMENT], nir[MESA_SHADER_FRAGMENT]);
 
    struct tu_nir_shaders *nir_shaders = NULL;
    if (!must_compile)
@@ -2115,6 +2118,8 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
     * links (goto done) reuse the library's already tagged object. */
    if (pons_c4_copy_fs && shaders[MESA_SHADER_FRAGMENT])
       shaders[MESA_SHADER_FRAGMENT]->pons_c4_kind = 1;
+   if (pons_c5_ssr_fs && shaders[MESA_SHADER_FRAGMENT])   /* PONS v131 C5 */
+      shaders[MESA_SHADER_FRAGMENT]->pons_c5_kind = 1;
 
 done:
 
@@ -5148,7 +5153,26 @@ tu_compute_pipeline_create(VkDevice device,
    bool pons_c1_is_cas;   /* no initializer: 'goto fail' may cross it */
    pons_c1_is_cas = __builtin_expect(pons_c1_mode() != 0, 0) &&
                     pons_c1_spirv_has(stage_info, true);
+   /* PONS v131 C5: tag cs.0cdb6e2cb6ec (SSR RGBA16F copy CS). */
+   bool pons_c5_is_cs;    /* no initializer: 'goto fail' may cross it */
+   pons_c5_is_cs = __builtin_expect(pons_c5_mode() != 0, 0) &&
+                   pons_c5_is_ssr_cs(stage_info);
    if (shader && pons_c1_is_cas && pons_c1_need_compile_cs()) {
+      vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
+      shader = NULL;
+   }
+   /* PONS v131 CS: tag SSR / SSAO CS pairs; compile in-process once for NIR capture. */
+   uint8_t pons_csf_role;
+   pons_csf_role = __builtin_expect(pons_csf_any_mode() != 0, 0)
+                   ? pons_csf_spirv_role(stage_info) : 0;
+   if (shader && pons_csf_role && pons_csf_need_compile(shader, pons_csf_role)) {
+      vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
+      shader = NULL;
+   }
+   /* PONS v133 SSR-Blur: tag 0675_cs / 0676_cs; compile once in-process to capture NIR. */
+   uint8_t pons_sb_role;   /* no initializer: 'goto fail' may cross it */
+   pons_sb_role = __builtin_expect(pons_sb_mode() != 0, 0) ? pons_sb_spirv_role(stage_info) : 0;
+   if (shader && pons_sb_need_compile(shader, pons_sb_role)) {
       vk_pipeline_cache_object_unref(&dev->vk, &shader->base);
       shader = NULL;
    }
@@ -5184,10 +5208,20 @@ tu_compute_pipeline_create(VkDevice device,
          goto fail;
       }
 
+      void *pons_csf_ext = pons_csf_detach(shader);   /* PONS v131 CS */
+      void *pons_sb_ext = pons_sb_detach(shader);     /* PONS v133 SSR-Blur */
       shader = tu_pipeline_cache_insert(cache, shader);
+      pons_csf_attach(dev, shader, pons_csf_ext);
+      pons_sb_attach(dev, shader, pons_sb_ext);
    }
    if (pons_c1_is_cas && shader)   /* PONS v122 C1 */
       shader->pons_c1_kind = 1;
+   if (pons_c5_is_cs && shader)    /* PONS v131 C5 */
+      shader->pons_c5_kind = 2;
+   if (pons_csf_role && shader)    /* PONS v131 CS */
+      shader->pons_csf_role = pons_csf_role;
+   if (pons_sb_role && shader)     /* PONS v133 SSR-Blur */
+      shader->pons_sb_role = pons_sb_role;
 
    pipeline_feedback.duration = os_time_get_nano() - pipeline_start;
 

@@ -36,6 +36,10 @@
 /* PONS v121 G1 (tu_cmd_buffer.cc): no-ops unless TU_RES_TRACE=1. */
 void pons_rt_img_bind(const struct tu_image *image);
 void pons_rt_img_unbind(const struct tu_image *image);
+/* PONS v131 C5 (tu_cmd_buffer.cc): no-ops unless TU_FUSE_SSR_COPY != 0. */
+int pons_c5_mode(void);
+void pons_c5_iview_add(const struct tu_image_view *iview);
+void pons_c5_iview_del(const struct tu_image_view *iview);
 
 uint32_t
 tu6_plane_count(VkFormat format)
@@ -1609,6 +1613,9 @@ tu_CreateImageView(VkDevice _device,
 
    tu_image_view_init(device, view, pCreateInfo);
 
+   if (__builtin_expect(pons_c5_mode() != 0, 0))   /* PONS v131 C5 */
+      pons_c5_iview_add(view);
+
    *pView = tu_image_view_to_handle(view);
 
    return VK_SUCCESS;
@@ -1624,6 +1631,9 @@ tu_DestroyImageView(VkDevice _device,
 
    if (!iview)
       return;
+
+   if (__builtin_expect(pons_c5_mode() != 0, 0))   /* PONS v131 C5 */
+      pons_c5_iview_del(iview);
 
    vk_object_free(&device->vk, pAllocator, iview);
 }

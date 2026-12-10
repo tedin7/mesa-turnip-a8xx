@@ -2986,10 +2986,10 @@ tu_CmdBlitImage2(VkCommandBuffer commandBuffer,
 
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "BlitImage2"); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, src_image, pBlitImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pBlitImageInfo->dstImage);
-   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on || cmd->pons_csf.any_skip || cmd->pons_c5.armed || cmd->pons_c5.skip_on || cmd->pons_sb.any_skip, 0))   /* PONS v121-v133 */
       pons_rt_xfer(cmd, "BLIT", src_image, dst_image);
 
    for (uint32_t i = 0; i < pBlitImageInfo->regionCount; ++i) {
@@ -3174,11 +3174,50 @@ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
                          const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_image, dst_image, pCopyBufferToImageInfo->dstImage);
-   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
-      pons_rt_xfer(cmd, "COPY_BUF2IMG", NULL, dst_image);
    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferToImageInfo->srcBuffer);
+   /* PONS v135: LPAC v2 Stage 2 (TU_LPAC_CLOTH=1) — let COPY_BUF2IMG record onto
+    * GFX cmd->cs without sealing lpac_cs, and track srcBuffer VA ranges so later
+    * buffer-only compute dispatches (Cloth/Skinning) are proven disjoint. */
+   if (pons_lpac_cloth() && cmd->lpac_active && !cmd->lpac_sealed && !cmd->state.pass) {
+      if (!cmd->lpac_saw_img_xfer) {
+         cmd->state.cache.flush_bits |= TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_WAIT_FOR_IDLE;
+         cmd->lpac_flush_bits |= TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_WAIT_FOR_IDLE;
+      }
+      cmd->lpac_saw_img_xfer = true;
+      cmd->lpac_has_gfx_side_ops = true;
+      cmd->lpac_bypassed_img_xfers++;
+      uint64_t slo = vk_buffer_address(&src_buffer->vk, 0);
+      uint64_t shi = slo + src_buffer->vk.size;
+      if (shi < slo) {
+         cmd->lpac_b2i_src_overflow = true;
+      } else {
+         bool merged = false;
+         for (uint32_t r = 0; r < cmd->lpac_b2i_src_count; r++) {
+            if (slo <= cmd->lpac_b2i_src_hi[r] && shi >= cmd->lpac_b2i_src_lo[r]) {
+               cmd->lpac_b2i_src_lo[r] = MIN2(cmd->lpac_b2i_src_lo[r], slo);
+               cmd->lpac_b2i_src_hi[r] = MAX2(cmd->lpac_b2i_src_hi[r], shi);
+               merged = true;
+               break;
+            }
+         }
+         if (!merged) {
+            if (cmd->lpac_b2i_src_count < ARRAY_SIZE(cmd->lpac_b2i_src_lo)) {
+               cmd->lpac_b2i_src_lo[cmd->lpac_b2i_src_count] = slo;
+               cmd->lpac_b2i_src_hi[cmd->lpac_b2i_src_count] = shi;
+               cmd->lpac_b2i_src_count++;
+            } else {
+               cmd->lpac_b2i_src_overflow = true;
+            }
+         }
+      }
+   } else if (!cmd->lpac_sealed) {
+      tu_lpac_seal_why(cmd, "CopyBufferToImage2");
+   }
+   cmd->lpac_has_gfx_img_op = true;
+   pons_lpac_trace(cmd, __func__);
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on || cmd->pons_csf.any_skip || cmd->pons_c5.armed || cmd->pons_c5.skip_on || cmd->pons_sb.any_skip, 0))   /* PONS v121-v133 */
+      pons_rt_xfer(cmd, "COPY_BUF2IMG", NULL, dst_image);
 
    pons_r2d_audit_add(PONS_R2D_COPY_BUF2IMG, (uint64_t)dst_image->vk.extent.width * dst_image->vk.extent.height);
    uint32_t wf_b2i_tag = pCopyBufferToImageInfo->regionCount ? ((pCopyBufferToImageInfo->pRegions[0].imageExtent.width << 16) | (pCopyBufferToImageInfo->pRegions[0].imageExtent.height & 0xffffu)) : 0;
@@ -3405,9 +3444,10 @@ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                          const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "CopyImageToBuffer2"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_buf_write = true;
    VK_FROM_HANDLE(tu_image, src_image, pCopyImageToBufferInfo->srcImage);
-   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on || cmd->pons_csf.any_skip || cmd->pons_c5.armed || cmd->pons_c5.skip_on || cmd->pons_sb.any_skip, 0))   /* PONS v121-v133 */
       pons_rt_xfer(cmd, "COPY_IMG2BUF", src_image, NULL);
    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyImageToBufferInfo->dstBuffer);
 
@@ -3902,10 +3942,11 @@ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
                  const VkCopyImageInfo2 *pCopyImageInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "CopyImage2"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_img_op = true;
    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
-   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on || cmd->pons_csf.any_skip || cmd->pons_c5.armed || cmd->pons_c5.skip_on || cmd->pons_sb.any_skip, 0))   /* PONS v121-v133 */
       pons_rt_xfer(cmd, "COPY_IMG", src_image, dst_image);
 
    pons_r2d_audit_add(PONS_R2D_COPY_IMG, (uint64_t)dst_image->vk.extent.width * dst_image->vk.extent.height);
@@ -4135,11 +4176,14 @@ template <chip CHIP>
 static struct tu_cs *
 cs_buf_op_setup(struct tu_cmd_buffer *cmd, enum global_shader sh_id)
 {
-   bool use_lpac = cmd->lpac_active && !cmd->lpac_sealed && pons_lpac_route_copy();
+   bool use_lpac = cmd->lpac_active && !cmd->lpac_sealed &&
+                   pons_lpac_route_copy() && !cmd->lpac_saw_img_xfer;
    if (__builtin_expect(PONS_FUSE_WATCH(cmd), 0))
       pons_lpac_trace(cmd, use_lpac ? "C" : "c");
    if (!use_lpac && !cmd->lpac_sealed)
-      tu_lpac_seal(cmd);
+      tu_lpac_seal_why(cmd, "CopyBufCS");
+   if (!use_lpac)
+      cmd->lpac_has_gfx_buf_write = true;
    struct tu_cs *cs = use_lpac ? tu_lpac_acquire_cs(cmd) : &cmd->cs;
    const struct ir3_shader_variant *v = cmd->device->global_shader_variants[sh_id];
    uint64_t va = cmd->device->global_shader_va[sh_id];
@@ -4341,7 +4385,8 @@ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
       return;
    }
 
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "CopyBuffer2"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_buf_write = true;
    bool unaligned_store = false;
    uint32_t total_size = 0;
    for (unsigned i = 0; i < pCopyBufferInfo->regionCount; ++i) {
@@ -4398,7 +4443,8 @@ tu_CmdUpdateBuffer(VkCommandBuffer commandBuffer,
       trace_end_update_buffer(&cmd->trace, &cmd->cs, dataSize, false);
       return;
    }
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "UpdateBuffer"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_buf_write = true;
    copy_buffer<CHIP>(cmd, vk_buffer_address(&buffer->vk, dstOffset),
                      tmp.iova, dataSize, block_size, &unaligned_store);
 
@@ -4444,7 +4490,8 @@ tu_cmd_fill_buffer(VkCommandBuffer commandBuffer,
       return;
    }
 
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "FillBuffer"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_buf_write = true;
    cmd->state.buf_transfer_ccu_dirty = true;
    bool unaligned_store = false;
    handle_buffer_unaligned_store<CHIP>(cmd, dstAddr, fillSize, &unaligned_store);
@@ -4526,10 +4573,11 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
                     const VkResolveImageInfo2 *pResolveImageInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "ResolveImage2"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_img_op = true;
    VK_FROM_HANDLE(tu_image, src_image, pResolveImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pResolveImageInfo->dstImage);
-   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on || cmd->pons_csf.any_skip || cmd->pons_c5.armed || cmd->pons_c5.skip_on || cmd->pons_sb.any_skip, 0))   /* PONS v121-v133 */
       pons_rt_xfer(cmd, "RESOLVE", src_image, dst_image);
    struct tu_cs *cs = &cmd->cs;
 
@@ -4917,9 +4965,10 @@ tu_CmdClearColorImage(VkCommandBuffer commandBuffer,
                       const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "ClearColorImage"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_img_op = true;
    VK_FROM_HANDLE(tu_image, image, image_h);
-   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on || cmd->pons_csf.any_skip || cmd->pons_c5.armed || cmd->pons_c5.skip_on || cmd->pons_sb.any_skip, 0))   /* PONS v121-v133 */
       pons_rt_xfer(cmd, "CLEAR_COLOR", NULL, image);
 
    pons_r2d_audit_add(PONS_R2D_CLEAR_COLOR, (uint64_t)image->vk.extent.width * image->vk.extent.height);
@@ -4969,9 +5018,10 @@ tu_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer,
                              const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "ClearDSImage"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_img_op = true;
    VK_FROM_HANDLE(tu_image, image, image_h);
-   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on, 0))   /* PONS v121 G1, v128 C4; PONS v129 C2h */
+   if (__builtin_expect(pons_rt_on() || cmd->pons_c4.armed || cmd->pons_c2.skip_on || cmd->pons_csf.any_skip || cmd->pons_c5.armed || cmd->pons_c5.skip_on || cmd->pons_sb.any_skip, 0))   /* PONS v121-v133 */
       pons_rt_xfer(cmd, "CLEAR_DS", NULL, image);
 
    trace_start_clear_depth_stencil_image(&cmd->trace, &cmd->cs, cmd,

@@ -40,7 +40,7 @@ ir3_nir_vectorize_filter(const nir_instr *instr, const void *data)
       const char *v = getenv("TU_RPT_OPT");
       s_rpt_opt = (v && v[0] >= '1' && v[0] <= '7') ? (v[0] - '0') : 0;
    }
-   int eff_rpt = pons_occ_rescue_pass ? 5 : s_rpt_opt;
+   int eff_rpt = (pons_occ_rescue_pass && pons_v134_light_rescue != 2) ? 5 : s_rpt_opt;
    if (eff_rpt == 2)
       return 0;
 
@@ -53,6 +53,25 @@ ir3_nir_vectorize_filter(const nir_instr *instr, const void *data)
 
    if (alu->def.bit_size == 64)
       return 0;
+   if (pons_v134_light_rescue == 2 && alu->op == nir_op_f2f32)
+      return 0;
+   if ((ir3_pons_v134_light() & 1u) &&
+       (alu->op == nir_op_fmul || alu->op == nir_op_f2i32 || alu->op == nir_op_fsub) &&
+       nir_cf_node_get_function(&instr->block->cf_node)->function->shader->info.stage == MESA_SHADER_FRAGMENT &&
+       util_bitcount64(nir_cf_node_get_function(&instr->block->cf_node)->function->shader->info.outputs_written) <= 2) {
+      unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+      for (unsigned si = 0; si < nsrc; si++) {
+         nir_instr *si_ins = nir_def_instr(alu->src[si].src.ssa);
+         if (si_ins->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_op iop = nir_instr_as_intrinsic(si_ins)->intrinsic;
+            if (iop == nir_intrinsic_load_frag_coord)
+               return 0;
+            if (alu->op == nir_op_fsub &&
+                (iop == nir_intrinsic_load_preamble || iop == nir_intrinsic_load_const_ir3))
+               return 0;
+         }
+      }
+   }
    bool rpt_active = (eff_rpt != 7) || (data != NULL);
    if (rpt_active && eff_rpt >= 1 && (alu->op == nir_op_fneg || alu->op == nir_op_fabs))
       return 0;
@@ -63,7 +82,7 @@ ir3_nir_vectorize_filter(const nir_instr *instr, const void *data)
                           alu->op == nir_op_flog2 || alu->op == nir_op_fexp2))
       return 0;
    if ((eff_rpt == 4 || eff_rpt == 6) &&
-       (alu->op == nir_op_fadd || alu->op == nir_op_fsub || alu->op == nir_op_iadd))
+       (alu->op == nir_op_fadd || alu->op == nir_op_fsub || alu->op == nir_op_iadd || alu->op == nir_op_f2i32))
       return 0;
    if (!ir3_supports_vectorized_nir_op(alu->op))
       return 0;

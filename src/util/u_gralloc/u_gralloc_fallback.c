@@ -1,3 +1,5 @@
+#include <unistd.h>
+#include <stdlib.h>
 /*
  * Mesa 3-D graphics library
  *
@@ -155,8 +157,24 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
       out->modifier = ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
    } else if (hnd->handle->numInts >= 3) {
       /* Modern QTI gralloc / snapalloc without 'gmsm' magic:
-       * int[0] = 0, int[1] = HAL format, int[2] = flags (0x08000000 = UBWC). */
-      bool ubwc = hnd->handle->data[hnd->handle->numFds + 2] & 0x08000000;
+       * Legacy guess checked int[2] & 0x08000000; Android 16 SnapAlloc (OPD2415)
+       * stores flags in int[1] (0x0a000000) and width/height in int[2]/int[3]. */
+      bool ubwc = (hnd->handle->data[hnd->handle->numFds + 2] & 0x08000000) != 0;
+      static int pons_ahb_fix = -1;
+      if (pons_ahb_fix < 0) {
+         const char *e = getenv("TU_AHB_UBWC_FIX");
+         pons_ahb_fix = (e && atoi(e) > 0) ? 1 : 0;
+      }
+      if (!ubwc && pons_ahb_fix && hnd->handle->numInts >= 4 &&
+          hnd->handle->data[hnd->handle->numFds] == 0 &&
+          (hnd->handle->data[hnd->handle->numFds + 1] & 0x08000000) &&
+          hnd->handle->data[hnd->handle->numFds + 3] > 0 &&
+          hnd->handle->numFds > 0 && hnd->handle->data[0] >= 0) {
+         off_t fsz = lseek(hnd->handle->data[0], 0, SEEK_END);
+         off_t lin = (off_t)stride * (off_t)hnd->handle->data[hnd->handle->numFds + 3];
+         if (fsz > lin)
+            ubwc = true;
+      }
       out->modifier = ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
    }
 #endif

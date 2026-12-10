@@ -6515,7 +6515,10 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
       if (s_sam_hoist < 0) {
          s_sam_hoist = 0;
       }
+      unsigned v134l = ir3_pons_v134_light();
       int eff_cliff = pons_occ_rescue_pass ? 9 : s_cliff_sched;
+      if ((v134l & 3u) && so->type == MESA_SHADER_FRAGMENT && eff_cliff < 9)
+         eff_cliff = 9;
       if ((eff_cliff >= 1 &&
            (so->type == MESA_SHADER_FRAGMENT || mesa_shader_stage_is_compute(so->type))) ||
           (s_sam_hoist >= 1 && so->type == MESA_SHADER_FRAGMENT)) {
@@ -6530,9 +6533,11 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
          unsigned ind1 = ir3_get_reg_independent_max_waves(so, dbl1);
          unsigned w1 = MIN2(ind1, ir3_get_reg_dependent_max_waves(so->compiler, rc1, dbl1));
 
+         bool v134_gbuf_cliff = ((v134l & 2u) && so->type == MESA_SHADER_FRAGMENT &&
+            w1 < ind1 && w1 >= 12 && w1 <= 14 && p1.full > 96 && p1.full <= 128);
          bool do_cliff = (eff_cliff >= 1 &&
             (so->type == MESA_SHADER_FRAGMENT || mesa_shader_stage_is_compute(so->type)) &&
-            w1 < ind1 && p1.full > 96 && (eff_cliff < 3 || w1 <= 10));
+            w1 < ind1 && p1.full > 96 && (eff_cliff < 3 || w1 <= 10 || v134_gbuf_cliff));
          bool do_hoist = (!do_cliff && s_sam_hoist >= 1 && so->type == MESA_SHADER_FRAGMENT &&
             w1 >= 12 && p1.full >= 80 && p1.full <= 120);
 
@@ -6560,9 +6565,11 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
 
                if (do_cliff) {
                   ir->cliff_pressure_mode = 1;
+                  ir->cliff_block_thresh = ((v134l & 2u) && v134_gbuf_cliff) ? ((w1 <= 12) ? 104u : 96u) : 0u;
                   ir->cliff_split_happened = false;
                   int ret2 = ir3_sched(ir);
                   ir->cliff_pressure_mode = 0;
+                  ir->cliff_block_thresh = 0;
 
                   bool accept = false;
                   unsigned p2_full = p1.full, w2 = w1;
@@ -6600,6 +6607,8 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
                            (eff_cliff >= 9) ? 5 : 0
                         };
                         unsigned c_thresh = (eff_cliff == 6) ? ((w1 <= 6) ? 192u : ((w1 <= 8) ? 152u : 128u)) : 0u;
+                        if ((v134l & 2u) && v134_gbuf_cliff)
+                           c_thresh = (w1 <= 12) ? 104u : 96u;
                         for (int mi = 0; mi < 3 && !accept && modes[mi] > 0; mi++) {
                            {
                               unsigned pbi = 0;

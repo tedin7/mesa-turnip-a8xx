@@ -123,7 +123,14 @@ instr_cost(nir_instr *instr, const void *data)
             const char *v = getenv("TU_PREAMBLE_OPT");
             s_popt = (v && v[0] == '1') ? 1 : 0;
          }
-         return (s_popt ? 10 : 4) * components;
+         bool boost_v134 = false;
+         if (alu->op == nir_op_frcp && (ir3_pons_v134_light() & 1u)) {
+            const nir_shader *sh = nir_cf_node_get_function(&instr->block->cf_node)->function->shader;
+            if (sh->info.stage == MESA_SHADER_FRAGMENT &&
+                util_bitcount64(sh->info.outputs_written) <= 2)
+               boost_v134 = true;
+         }
+         return ((s_popt || boost_v134) ? 10 : 4) * components;
       }
 
       /* Instructions that become src modifiers. Note for conversions this is

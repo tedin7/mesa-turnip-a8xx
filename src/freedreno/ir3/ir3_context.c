@@ -420,7 +420,7 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
          const char *v = getenv("TU_POSTVEC_SINK");
          s_pv_sink = (v && v[0] >= '1' && v[0] <= '4') ? (v[0] - '0') : 0;
       }
-      int eff_pv_sink = pons_occ_rescue_pass ? 2 : s_pv_sink;
+      int eff_pv_sink = (pons_occ_rescue_pass && pons_v134_light_rescue != 2) ? 2 : s_pv_sink;
       if (eff_pv_sink >= 1 && ctx->s->info.stage == MESA_SHADER_FRAGMENT &&
           (eff_pv_sink != 4 || ctx_has_loop)) {
          nir_move_options mopts = nir_move_const_undef | nir_move_copies |

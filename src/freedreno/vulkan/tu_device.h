@@ -293,6 +293,9 @@ struct tu6_global
    uint64_t preemption_latency_cmp_scratch;
    uint64_t zero_64b;
 
+   /* PONS v135: LPAC v2 pre-allocated 2-dword CP_NOP IB1 for empty-GFX LPAC wait submits */
+   alignas(16) uint32_t lpac_nop_ib[4];
+
    struct bcolor_entry bcolor_builtin[TU_BORDER_COLOR_BUILTIN];
    struct bcolor_entry bcolor[];
 };

@@ -640,6 +640,7 @@ needs_binning_variant(struct ir3_shader_variant *v)
 }
 
 __thread int pons_occ_rescue_pass = 0;
+__thread int pons_v134_light_rescue = 0;
 __thread int pons_v123_alt_pass = 0;
 __thread int pons_v123_alt_cands = 0;
 
@@ -681,7 +682,7 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
    nir_shader *pre_nir = NULL;
 
    if (!shader->nir_finalized) {
-      if ((s_occ_rescue >= 1 || (ir3_pons_v123_opt() & 1u)) &&
+      if ((s_occ_rescue >= 1 || (ir3_pons_v123_opt() & 1u) || (ir3_pons_v134_light() & 3u)) &&
           shader->type == MESA_SHADER_FRAGMENT && !needs_binning_variant(v))
          pre_nir = nir_shader_clone(shader, shader->nir);
       pons_v123_alt_cands = 0;
@@ -727,6 +728,18 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
       pons_try_rescue = (v->info.max_waves <= 8 && v->outputs_count <= 2);
    else
       pons_try_rescue = (v->info.max_waves <= 8 || (s_occ_rescue == 3 && v->info.max_waves <= 14));
+   unsigned v134l = ir3_pons_v134_light();
+   int v134_rmode = 0;
+   if (!pons_try_rescue && pre_nir) {
+      if ((v134l & 1u) && v->info.max_waves <= 10 && v->outputs_count <= 2) {
+         pons_try_rescue = true;
+         v134_rmode = 1;
+      } else if ((v134l & 2u) && v->info.max_waves >= 12 && v->info.max_waves <= 14 &&
+                 v->raw_full_pressure <= 124u) {
+         pons_try_rescue = true;
+         v134_rmode = 2;
+      }
+   }
    if (pre_nir && pons_try_rescue) {
       struct ir3_shader_variant *v2 = alloc_variant(shader, key, NULL, mem_ctx);
       if (v2) {
@@ -735,15 +748,23 @@ create_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
          shader->nir = pre_nir;
          pre_nir = NULL;
          pons_occ_rescue_pass = 1;
+         pons_v134_light_rescue = (v134l & 1u) && v->info.max_waves <= 10 ? 1 : v134_rmode;
          ir3_nir_post_finalize(shader);
          struct ir3_const_state *cs2 = ir3_const_state_mut(v2);
          cs2->num_app_ubos = MAX2(1, shader->nir->info.num_ubos);
          bool ok2 = compile_variant(shader, v2);
          pons_occ_rescue_pass = 0;
+         pons_v134_light_rescue = 0;
+         unsigned v1_real = v->info.instrs_count - v->info.nops_count;
+         unsigned v2_real = v2->info.instrs_count - v2->info.nops_count;
+         unsigned max_tot_add = MAX2(80u, v->info.instrs_count / 16u);
+         bool bloat_ok = (v134_rmode == 2)
+                            ? (v2_real <= v1_real + 80u && v2->info.instrs_count <= v->info.instrs_count + max_tot_add)
+                            : (s_occ_rescue != 2 || v2->info.instrs_count <= v->info.instrs_count + 200u);
          bool accept2 = ok2 &&
                         v2->info.max_waves > v->info.max_waves &&
                         v2->info.stp_count == 0 && v2->info.ldp_count == 0 &&
-                        (s_occ_rescue != 2 || v2->info.instrs_count <= v->info.instrs_count + 200) ;
+                        bloat_ok;
          if (accept2) {
             if (v2->disasm_info.write_disasm)
                v2->disasm_info.nir = nir_shader_as_str(shader->nir, v2);

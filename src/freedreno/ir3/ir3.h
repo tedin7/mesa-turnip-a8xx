@@ -2203,6 +2203,20 @@ ir3_pons_v123_opt(void)
    return (unsigned)s_v123;
 }
 
+/* PONS v134: TU_V134_LIGHT (decimal bitmask, default 0):
+ *   Bit 1 (1): 0647_fs deferred lighting family exact live-range reduction
+ *   Bit 2 (2): G-buffer 12w->14w / 14w->16w zero-bloat selective OCC_RESCUE + sched tightening */
+static inline unsigned
+ir3_pons_v134_light(void)
+{
+   static int s_v134_l = -1;
+   if (s_v134_l < 0) {
+      const char *v = getenv("TU_V134_LIGHT");
+      s_v134_l = (v && v[0] >= '0' && v[0] <= '9') ? (int)strtoul(v, NULL, 10) : 0;
+   }
+   return (unsigned)s_v134_l;
+}
+
 /* The soft delay for approximating the cost of (ss). */
 static inline unsigned
 soft_ss_delay(struct ir3_instruction *instr)

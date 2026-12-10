@@ -111,7 +111,15 @@ tu_CmdSetEvent2(VkCommandBuffer commandBuffer,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   /* PONS v135: Stage 2 (TU_LPAC_CLOTH=1) — SetEvent2 stays on GFX cmd->cs
+    * (which executes strictly AFTER lpac_cs completes), so signaling the event
+    * on GFX guarantees all LPAC + prior GFX work is done. Never emits on lpac_cs. */
+   if (pons_lpac_cloth() && cmd->lpac_active && !cmd->lpac_sealed && !cmd->state.pass) {
+      cmd->lpac_has_gfx_side_ops = true;
+   } else if (!cmd->lpac_sealed) {
+      tu_lpac_seal_why(cmd, "SetEvent2");
+   }
+   pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_event, event, _event);
    VkPipelineStageFlags2 src_stage_mask =
       vk_collect_dependency_info_src_stages(pDependencyInfo);
@@ -134,7 +142,7 @@ tu_CmdResetEvent2(VkCommandBuffer commandBuffer,
                   VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "ResetEvent2"); pons_lpac_trace(cmd, __func__);
    VK_FROM_HANDLE(tu_event, event, _event);
 
    tu_write_event<CHIP>(cmd, event, stageMask, 0);
@@ -149,7 +157,7 @@ tu_CmdWaitEvents2(VkCommandBuffer commandBuffer,
                   const VkDependencyInfo* pDependencyInfos)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "WaitEvents2"); pons_lpac_trace(cmd, __func__);
    struct tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
 
    for (uint32_t i = 0; i < eventCount; i++) {

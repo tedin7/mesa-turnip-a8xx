@@ -684,8 +684,27 @@ vk_android_get_ahb_layout(
       .hal_format = description.format,
    };
 
-   return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
-                                            out_layouts, max_planes);
+   VkResult res = vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
+                                                    out_layouts, max_planes);
+   static int ubwc_log = -1;
+   if (ubwc_log < 0) {
+      const char *e = getenv("WINE_ANDROID_SWAPCHAIN_UBWC_LOG");
+      ubwc_log = (e && atoi(e) > 0) ? 1 : 0;
+   }
+   if (ubwc_log && handle) {
+      off_t fsz = (handle->numFds > 0 && handle->data[0] >= 0)
+                  ? lseek(handle->data[0], 0, SEEK_END) : -1;
+      int n = handle->numInts < 8 ? handle->numInts : 8;
+      int ints[8] = {0};
+      for (int i = 0; i < n; i++) ints[i] = handle->data[handle->numFds + i];
+      fprintf(stderr, "[PONS_AHB_UBWC] %ux%u stride=%u fmt=0x%x usage=0x%llx fds=%d ints=%d fsz=%lld mod=0x%llx ints=[0x%x,0x%x,0x%x,0x%x,0x%x,0x%x,0x%x,0x%x]\n",
+              description.width, description.height, description.stride,
+              description.format, (unsigned long long)description.usage,
+              handle->numFds, handle->numInts, (long long)fsz,
+              (unsigned long long)out->drmFormatModifier,
+              ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6], ints[7]);
+   }
+   return res;
 }
 
 /* From the Android hardware_buffer.h header:

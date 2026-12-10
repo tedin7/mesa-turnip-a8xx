@@ -137,6 +137,18 @@ struct tu_shader
    /* PONS v128 C4 (TU_FUSE_COPY, default off): 1 on the 1:1 copy FS
     * (fs.7757ee30), tagged at pipeline creation; nothing else changes. */
    uint8_t pons_c4_kind;
+   /* PONS v131 CS (TU_FUSE_SSR / TU_FUSE_SSAO, default off):
+    * struct pons_csf_ext * on producer/consumer CS; role = (pair<<2)|kind
+    * where kind 1 = producer, 2 = consumer. */
+   void *pons_csf;
+   uint8_t pons_csf_role;
+   /* PONS v131 C5 (TU_FUSE_SSR_COPY, default off): 1 on fs.035d5a95cdab,
+    * 2 on cs.0cdb6e2cb6ec; tagged at pipeline creation, zero shader edits. */
+   uint8_t pons_c5_kind;
+   /* PONS v133 SSR-Blur (TU_FUSE_SSR_BLUR, default off):
+    * pons_sb = struct pons_sb_ext * on 0675_cs (role=1) and 0676_cs (role=2). */
+   void *pons_sb;
+   uint8_t pons_sb_role;
 };
 
 struct tu_shader_key {
@@ -401,5 +413,76 @@ pons_c2b_fused_program(struct tu_device *dev, struct tu_shader *fs, uint64_t pro
 int pons_c4_mode(void);
 bool pons_c4_log_on(void);
 bool pons_c4_is_copy_fs(const VkPipelineShaderStageCreateInfo *si, const nir_shader *nir);
+
+/* PONS v131 CS: primary CS->CS late NIR splice (TU_FUSE_SSR / TU_FUSE_SSAO).
+ * pair 0 = SSR (0673_cs -> 0674_cs, RGBA16F, 2 consumer UAVs),
+ * pair 1 = SSAO (0527_cs -> 0528_cs, UNORM8 .x, 1 consumer UAV). */
+#define PONS_CSF_SSR       0
+#define PONS_CSF_SSAO      1
+#define PONS_CSF_NUM_PAIRS 2
+#define PONS_CSF_MAX_UAVS  2
+
+int pons_csf_mode(int pair);
+int pons_csf_any_mode(void);
+bool pons_csf_any_skip_mode(void);
+bool pons_csf_log_on(int pair);
+const char *pons_csf_pair_name(int pair);
+uint8_t pons_csf_spirv_role(const VkPipelineShaderStageCreateInfo *si);
+bool pons_csf_need_compile(const struct tu_shader *sh, uint8_t role);
+void pons_csf_ext_free(struct tu_device *dev, void *p);
+void *pons_csf_detach(struct tu_shader *s);
+void pons_csf_attach(struct tu_device *dev, struct tu_shader *s, void *ext);
+struct pons_csf_shader_info {
+   int pair;
+   int kind;                        /* 0 none, 1 producer, 2 consumer */
+   uint64_t id;
+   uint32_t set_mask;
+   uint16_t local_size[3];
+   unsigned nuav;
+   uint8_t uav_set[PONS_CSF_MAX_UAVS];
+   uint16_t uav_desc[PONS_CSF_MAX_UAVS];
+   /* consumer: sampler used on the target texel read (when has_samp) */
+   bool has_samp;
+   uint8_t samp_set;
+   uint16_t samp_desc;
+};
+bool pons_csf_get_info(const struct tu_shader *sh, struct pons_csf_shader_info *out);
+bool pons_csf_consumer_sampler(const struct tu_shader *cons, unsigned tex_set, unsigned tex_desc,
+                               bool *has_samp, unsigned *samp_set, unsigned *samp_desc);
+struct tu_shader *
+pons_csf_fused_shader(struct tu_device *dev, struct tu_shader *cons,
+                      uint64_t prod_id, unsigned prod_uav_set, unsigned prod_uav_desc,
+                      unsigned tex_set, unsigned tex_desc, uint32_t slots,
+                      const char **why);
+
+/* PONS v131 C5: SSR copy redirect (fs.035d5a95 -> cs.0cdb6e2c) */
+int pons_c5_mode(void);
+bool pons_c5_log_on(void);
+bool pons_c5_is_ssr_fs(const VkPipelineShaderStageCreateInfo *si, const nir_shader *nir);
+bool pons_c5_is_ssr_cs(const VkPipelineShaderStageCreateInfo *si);
+
+/* PONS v133 SSR-Blur: 2D LDS fusion of 0675_cs + 0676_cs (TU_FUSE_SSR_BLUR).
+ * Default off (0); zero overhead when unset. */
+#define PONS_SB_TW 32u
+#define PONS_SB_TH 16u
+int pons_sb_mode(void);
+bool pons_sb_log_on(void);
+uint8_t pons_sb_spirv_role(const VkPipelineShaderStageCreateInfo *si);
+bool pons_sb_need_compile(const struct tu_shader *sh, uint8_t role);
+void pons_sb_ext_free(struct tu_device *dev, void *p);
+void *pons_sb_detach(struct tu_shader *s);
+void pons_sb_attach(struct tu_device *dev, struct tu_shader *s, void *ext);
+struct pons_sb_shader_info {
+   uint64_t id;
+   uint8_t kind;            /* 1 = 0675_cs (H), 2 = 0676_cs (V) */
+   uint32_t local_size[3];
+   uint32_t set_mask;
+   uint8_t uav_set, h_set;
+   uint16_t uav_desc, h_samp_desc, h_tex_desc, h_ubo_desc;
+};
+bool pons_sb_get_info(const struct tu_shader *sh, struct pons_sb_shader_info *out);
+struct tu_shader *
+pons_sb_fused_shader(struct tu_device *dev, struct tu_shader *cons,
+                     uint64_t prod_id, unsigned prod_slot, const char **why_out);
 
 #endif /* TU_SHADER_H */

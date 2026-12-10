@@ -37,20 +37,44 @@ struct tu_queue
 
    int fence;           /* timestamp/fence of the last queue submission */
 
-   /* PONS v119: KGSL_CONTEXT_LPAC companion async compute context */
+   /* PONS v119/v135: KGSL_CONTEXT_LPAC companion async compute context */
    uint32_t lpac_queue_id;
    uint32_t lpac_last_ts;
    uint32_t gfx_geom_done_ts;
+   uint32_t postfx_submits_since_split;
+   uint32_t lpac_empty_gfx_nop_submits;
    bool     has_lpac_last_ts;
    bool     has_gfx_geom_done_ts;
    bool     postfx_active_window;
 };
 
+/* PONS v135: LPAC v2 toggle (fixes all 4 v119 EDEADLK bugs; default OFF) */
+static inline int pons_lpac_v2(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_LPAC_V2");
+      s_v = (e && e[0] == '1') ? 1 : 0;
+   }
+   return s_v;
+}
 static inline int pons_lpac_mode(void) {
    static int s_v = -1;
    if (__builtin_expect(s_v < 0, 0)) {
       const char *e = getenv("TU_LPAC");
-      s_v = (e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : 0;
+      int m = (e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : 0;
+      if (m == 1 && pons_lpac_v2()) {
+         fprintf(stderr, "[TU_LPAC] REFUSING TU_LPAC=1 under TU_LPAC_V2=1 (mode 1 degrades device clocks until reboot); forcing mode=0\n");
+         m = 0;
+      }
+      s_v = m;
+   }
+   return s_v;
+}
+static inline int pons_lpac_cloth(void) {
+   static int s_v = -1;
+   if (__builtin_expect(s_v < 0, 0)) {
+      const char *e = getenv("TU_LPAC_CLOTH");
+      s_v = (e && e[0] == '1' && pons_lpac_v2() && pons_lpac_mode() >= 2) ? 1 : 0;
    }
    return s_v;
 }
@@ -82,7 +106,10 @@ static inline int pons_lpac_route_copy(void) {
    static int s_v = -1;
    if (__builtin_expect(s_v < 0, 0)) {
       const char *e = getenv("TU_LPAC_ROUTE_COPY");
-      s_v = (e && e[0] == '0') ? 0 : 1;
+      if (pons_lpac_v2())
+         s_v = (e && e[0] == '1') ? 1 : 0;
+      else
+         s_v = (e && e[0] == '0') ? 0 : 1;
    }
    return s_v;
 }

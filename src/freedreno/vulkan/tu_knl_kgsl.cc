@@ -384,8 +384,9 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
          };
          if (safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &lreq) == 0) {
             queue->lpac_queue_id = lreq.drawctxt_id;
-            fprintf(stderr, "[TU_LPAC] enabled! gfx_ctx=%u lpac_ctx=%u mode=%d min_wgs=%llu route_copy=%d\n",
+            fprintf(stderr, "[TU_LPAC] enabled! gfx_ctx=%u lpac_ctx=%u mode=%d v2=%d cloth=%d min_wgs=%llu route_copy=%d\n",
                     queue->msm_queue_id, queue->lpac_queue_id, pons_lpac_mode(),
+                    pons_lpac_v2(), pons_lpac_cloth(),
                     (unsigned long long)pons_lpac_min_wgs(), pons_lpac_route_copy());
          } else {
             fprintf(stderr, "[TU_LPAC] DRAWCTXT_CREATE(LPAC) failed: %s\n", strerror(errno));
@@ -1565,10 +1566,20 @@ kgsl_syncobj_merge(struct tu_device *device,
    kgsl_syncobj_init(&ret, true);
    VkResult result = VK_SUCCESS;
 
+   static int pons_poll_fd = -1;
+   if (__builtin_expect(pons_poll_fd < 0, 0)) {
+      const char *e = getenv("TU_KGSL_POLL_SYNCFD");
+      pons_poll_fd = (e && atoi(e) > 0) ? 1 : 0;
+   }
    for (uint32_t i = 0; i < count; ++i) {
       const struct kgsl_syncobj *sync = syncobjs[i];
       if (sync->state == KGSL_SYNCOBJ_STATE_SIGNALED)
          continue;
+      if (pons_poll_fd && sync->state == KGSL_SYNCOBJ_STATE_FD && sync->fd >= 0) {
+         struct pollfd pfd = { .fd = sync->fd, .events = POLLIN };
+         if (poll(&pfd, 1, 0) > 0 && !(pfd.revents & (POLLERR | POLLNVAL)))
+            continue;
+      }
       if (sync->state == KGSL_SYNCOBJ_STATE_UNSIGNALED) {
          kgsl_syncobj_reset(&ret);
          *out = ret;
@@ -1730,6 +1741,17 @@ vk_kgsl_sync_import_sync_file(struct vk_device *device,
                               int fd)
 {
    struct vk_kgsl_syncobj *s = container_of(sync, struct vk_kgsl_syncobj, vk);
+   static int pons_poll_imp = -1;
+   if (__builtin_expect(pons_poll_imp < 0, 0)) {
+      const char *e = getenv("TU_KGSL_POLL_SYNCFD");
+      pons_poll_imp = (e && atoi(e) > 0) ? 1 : 0;
+   }
+   if (fd >= 0 && pons_poll_imp) {
+      struct pollfd pfd = { .fd = fd, .events = POLLIN };
+      if (poll(&pfd, 1, 0) > 0 && !(pfd.revents & (POLLERR | POLLNVAL))) {
+         return kgsl_syncobj_import(&s->syncobj, -1);
+      }
+   }
    if (fd >= 0) {
       fd = os_dupfd_cloexec(fd);
       if (fd < 0) {
@@ -1891,6 +1913,7 @@ static VkResult
 kgsl_lpac_submit(struct tu_queue *queue,
                  const struct tu_cs_entry *entries,
                  unsigned num_entries,
+                 struct vk_sync_wait *waits, uint32_t wait_count,
                  bool wait_gfx, uint32_t wait_gfx_ts,
                  uint32_t *out_lpac_ts)
 {
@@ -1908,43 +1931,94 @@ kgsl_lpac_submit(struct tu_queue *queue,
 
    for (unsigned i = 0; i < num_entries; i++) {
       cmds[i] = (struct kgsl_command_object) {
-         .offset = entries[i].offset,
-         .gpuaddr = entries[i].bo->iova,
+         .offset = 0,
+         .gpuaddr = entries[i].bo->iova + entries[i].offset,
          .size = entries[i].size,
          .flags = KGSL_CMDLIST_IB,
          .id = entries[i].bo->gem_handle,
       };
    }
 
-   struct kgsl_cmd_syncpoint_timestamp ts = {
-      .context_id = queue->msm_queue_id,
-      .timestamp = wait_gfx_ts,
-   };
-   struct kgsl_command_syncpoint sync = {
-      .type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP,
-      .priv = reinterpret_cast<uintptr_t>(&ts),
-      .size = sizeof(ts),
-   };
+   /* PONS v135: LPAC v2 Bug #2 fix — forward external Vulkan wait semaphores
+    * onto the LPAC submit so LPAC never bypasses an un-waited vk_submit->waits. */
+   struct kgsl_syncobj wait_sync;
+   kgsl_syncobj_init(&wait_sync, true);
+   if (wait_count > 0 && waits != NULL) {
+      const struct kgsl_syncobj *wait_semaphores[wait_count];
+      for (uint32_t i = 0; i < wait_count; i++) {
+         wait_semaphores[i] = &container_of(waits[i].sync, struct vk_kgsl_syncobj, vk)->syncobj;
+      }
+      VkResult res = kgsl_syncobj_merge(queue->device, wait_semaphores, wait_count, &wait_sync);
+      if (res != VK_SUCCESS) {
+         if (cmds != stack_cmds)
+            free(cmds);
+         return res;
+      }
+      assert(wait_sync.state != KGSL_SYNCOBJ_STATE_UNSIGNALED);
+   }
+
+   struct kgsl_cmd_syncpoint_timestamp ext_ts_sp;
+   struct kgsl_cmd_syncpoint_fence ext_fn_sp;
+   struct kgsl_cmd_syncpoint_timestamp gfx_ts_sp;
+   struct kgsl_command_syncpoint syncs[2] = {};
+   uint32_t num_syncs = 0;
+   bool gfx_merged = false;
+
+   switch (wait_sync.state) {
+   case KGSL_SYNCOBJ_STATE_SIGNALED:
+      break;
+   case KGSL_SYNCOBJ_STATE_TS:
+      ext_ts_sp.context_id = wait_sync.queue->msm_queue_id;
+      ext_ts_sp.timestamp = wait_sync.timestamp;
+      if (wait_gfx && wait_sync.queue == queue) {
+         ext_ts_sp.timestamp = max_ts(ext_ts_sp.timestamp, wait_gfx_ts);
+         gfx_merged = true;
+      }
+      syncs[num_syncs].type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP;
+      syncs[num_syncs].priv = reinterpret_cast<uintptr_t>(&ext_ts_sp);
+      syncs[num_syncs].size = sizeof(ext_ts_sp);
+      num_syncs++;
+      break;
+   case KGSL_SYNCOBJ_STATE_FD:
+      ext_fn_sp.fd = wait_sync.fd;
+      syncs[num_syncs].type = KGSL_CMD_SYNCPOINT_TYPE_FENCE;
+      syncs[num_syncs].priv = reinterpret_cast<uintptr_t>(&ext_fn_sp);
+      syncs[num_syncs].size = sizeof(ext_fn_sp);
+      num_syncs++;
+      break;
+   default:
+      UNREACHABLE("invalid syncobj state");
+   }
+
+   if (wait_gfx && !gfx_merged) {
+      gfx_ts_sp.context_id = queue->msm_queue_id;
+      gfx_ts_sp.timestamp = wait_gfx_ts;
+      syncs[num_syncs].type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP;
+      syncs[num_syncs].priv = reinterpret_cast<uintptr_t>(&gfx_ts_sp);
+      syncs[num_syncs].size = sizeof(gfx_ts_sp);
+      num_syncs++;
+   }
 
    struct kgsl_gpu_command req = {
       .flags = KGSL_CMDBATCH_SUBMIT_IB_LIST,
       .cmdlist = reinterpret_cast<uintptr_t>(cmds),
       .cmdsize = sizeof(struct kgsl_command_object),
       .numcmds = num_entries,
-      .synclist = wait_gfx ? reinterpret_cast<uintptr_t>(&sync) : 0,
-      .syncsize = sizeof(sync),
-      .numsyncs = wait_gfx ? 1u : 0u,
+      .synclist = num_syncs ? reinterpret_cast<uintptr_t>(syncs) : 0,
+      .syncsize = sizeof(syncs[0]),
+      .numsyncs = num_syncs,
       .context_id = queue->lpac_queue_id,
    };
 
    int ret = safe_ioctl(queue->device->physical_device->local_fd,
                         IOCTL_KGSL_GPU_COMMAND, &req);
    const int error = errno;
+   kgsl_syncobj_destroy(&wait_sync);
    if (cmds != stack_cmds)
       free(cmds);
    if (ret) {
-      fprintf(stderr, "[TU_LPAC] lpac_submit failed: %s (num_entries=%u wait_gfx=%d ts=%u)\n",
-              strerror(error), num_entries, wait_gfx ? 1 : 0, wait_gfx_ts);
+      fprintf(stderr, "[TU_LPAC] lpac_submit failed: %s (num_entries=%u waits=%u wait_gfx=%d ts=%u)\n",
+              strerror(error), num_entries, wait_count, wait_gfx ? 1 : 0, wait_gfx_ts);
       return vk_device_set_lost(&queue->device->vk, "lpac submit failed: %s\n", strerror(error));
    }
 
@@ -1968,6 +2042,25 @@ kgsl_queue_submit_impl(struct tu_queue *queue, void *_submit,
 #if HAVE_PERFETTO
    uint64_t start_ts = tu_perfetto_begin_submit();
 #endif
+
+   /* PONS v135: LPAC v2 Bug #1 fix — when wait_lpac is true and GFX has 0 commands,
+    * NEVER take the empty-GFX fast path (which drops wait_lpac and signals DXVK's
+    * submit fence early -> UAF while LPAC executes -> EDEADLK). Inject a 2-dword
+    * CP_NOP GFX IB1 from device->global_bo so GFX waits on lpac_ts, advances
+    * queue->fence monotonically, and keeps all signal syncobjs ordered after LPAC. */
+   if (pons_lpac_v2() && wait_lpac && queue->lpac_queue_id &&
+       submit->commands.size == 0 && submit->bind_cmds.size == 0) {
+      struct kgsl_command_object *nop_cmd = static_cast<struct kgsl_command_object *>(
+         util_dynarray_grow(&submit->commands, struct kgsl_command_object, 1));
+      *nop_cmd = (struct kgsl_command_object) {
+         .offset = 0,
+         .gpuaddr = queue->device->global_bo->iova + gb_offset(lpac_nop_ib),
+         .size = 2 * sizeof(uint32_t),
+         .flags = KGSL_CMDLIST_IB,
+         .id = queue->device->global_bo->gem_handle,
+      };
+      queue->lpac_empty_gfx_nop_submits++;
+   }
 
    if (submit->commands.size == 0 && submit->bind_cmds.size == 0) {
       /* This handles the case where we have a wait and no commands to submit.

@@ -494,9 +494,11 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
       bool first_gfx_sub = true;
       bool pending_lpac_wait = false;
       uint32_t pending_lpac_ts = 0;
+      bool v2 = pons_lpac_v2() != 0;
       bool has_pending_gfx = false;
       bool submit_had_postfx_split = false;
       bool submit_had_3d_depth = false;
+      bool submit_had_non_ui_gfx = false;
 
       auto flush_gfx_chunk = [&](bool is_final) -> VkResult {
          VkResult r = device->instance->knl->gfx_submit_with_lpac_wait(
@@ -517,25 +519,33 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
          struct tu_cmd_buffer *cmd = cmd_buffers[i];
          if (cmd->has_3d_scene_depth_rp)
             submit_had_3d_depth = true;
+         if (cmd->lpac_has_gfx_buf_write)
+            submit_had_non_ui_gfx = true;
 
          if (cmd->lpac_started && cmd->lpac_cs.entry_count > 0) {
             bool can_overlap = (mode >= 2) && queue->postfx_active_window &&
                                queue->has_gfx_geom_done_ts &&
-                               (cmd->lpac_total_wgs >= min_wgs);
+                               (cmd->lpac_total_wgs >= min_wgs) &&
+                               (!v2 || (cmd->lpac_dispatches > 0 && !has_pending_gfx));
             bool do_offload = (mode == 1 && cmd->lpac_total_wgs >= min_wgs) || can_overlap;
             if (do_log && (cmd->lpac_dispatches > 0 || cmd->lpac_copy_ops > 0)) {
                Dl_info di = {};
                unsigned long ra_off = (unsigned long)cmd->lpac_seal_ra;
                if (cmd->lpac_seal_ra && dladdr((void *)cmd->lpac_seal_ra, &di) && di.dli_fbase)
                   ra_off -= (unsigned long)(uintptr_t)di.dli_fbase;
-               fprintf(stderr, "[TU_LPAC] sub=%u cb=%u/%u seal_ra=+0x%lx post_disp=%u post_wgs=%llu ts=%u disp=%u copy=%u wgs=%llu offload=%d overlap=%d postfx_win=%d split=%u 3d=%d\n",
-                       device->submit_count, i, cmdbuf_count, ra_off,
+               fprintf(stderr, "[TU_LPAC] sub=%u cb=%u/%u seal=%s(+0x%lx) post_disp=%u post_wgs=%llu ts=%u disp=%u cloth=%u b2i=%u copy=%u wgs=%llu offload=%d overlap=%d postfx_win=%d pg=%d waits=%u nop_sub=%u split=%u 3d=%d\n",
+                       device->submit_count, i, cmdbuf_count,
+                       cmd->lpac_seal_reason ? cmd->lpac_seal_reason : "-", ra_off,
                        cmd->lpac_post_seal_disp, (unsigned long long)cmd->lpac_post_seal_wgs,
                        cmd->lpac_ts_ops,
-                       cmd->lpac_dispatches, cmd->lpac_copy_ops,
+                       cmd->lpac_dispatches, cmd->lpac_cloth_dispatches,
+                       cmd->lpac_bypassed_img_xfers, cmd->lpac_copy_ops,
                        (unsigned long long)cmd->lpac_total_wgs,
                        do_offload ? 1 : 0, can_overlap ? 1 : 0,
                        queue->postfx_active_window ? 1 : 0,
+                       has_pending_gfx ? 1 : 0,
+                       first_gfx_sub ? vk_submit->wait_count : 0u,
+                       queue->lpac_empty_gfx_nop_submits,
                        cmd->postfx_split_entry, cmd->has_3d_scene_depth_rp ? 1 : 0);
                if (cmd->lpac_post_seal_disp > 0)
                   pons_lpac_trace_print(cmd, device->submit_count, i);
@@ -547,10 +557,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                bool flushed_gfx_here = has_pending_gfx;
                if (has_pending_gfx) {
                   result = flush_gfx_chunk(false);
-                  if (result != VK_SUCCESS) { mtx_unlock(&device->submit_mutex); goto out; }
+                  if (result != VK_SUCCESS) { queue->postfx_active_window = false; mtx_unlock(&device->submit_mutex); goto out; }
                   tu_submit_finish(device, submit);
                   submit = tu_submit_create(device);
-                  if (!submit) { mtx_unlock(&device->submit_mutex); result = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail_create_submit; }
+                  if (!submit) { queue->postfx_active_window = false; mtx_unlock(&device->submit_mutex); result = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail_create_submit; }
                }
                bool wait_gfx = false;
                uint32_t wait_gfx_ts = 0;
@@ -558,10 +568,12 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                   wait_gfx = true;
                   wait_gfx_ts = queue->gfx_geom_done_ts;
                   queue->postfx_active_window = false;
+                  queue->postfx_submits_since_split = 0;
                } else if (can_overlap && queue->fence >= 0) {
                   wait_gfx = true;
                   wait_gfx_ts = (uint32_t)queue->fence;
                   queue->postfx_active_window = false;
+                  queue->postfx_submits_since_split = 0;
                   if (do_log)
                      fprintf(stderr, "[TU_LPAC] sub=%u cb=%u overlap dg=1 (gfx flushed earlier in submit, wait fence=%u)\n",
                              device->submit_count, i, wait_gfx_ts);
@@ -572,14 +584,18 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                uint32_t lpac_ts = 0;
                result = device->instance->knl->lpac_submit(
                   queue, cmd->lpac_cs.entries, cmd->lpac_cs.entry_count,
+                  (v2 && first_gfx_sub) ? vk_submit->waits : NULL,
+                  (v2 && first_gfx_sub) ? vk_submit->wait_count : 0,
                   wait_gfx, wait_gfx_ts, &lpac_ts);
-               if (result != VK_SUCCESS) { mtx_unlock(&device->submit_mutex); goto out; }
+               if (result != VK_SUCCESS) { queue->postfx_active_window = false; mtx_unlock(&device->submit_mutex); goto out; }
                pending_lpac_wait = true;
                pending_lpac_ts = lpac_ts;
             } else {
                submit_add_entries(device, submit, &dump_cmds,
                                   cmd->lpac_cs.entries, cmd->lpac_cs.entry_count);
                has_pending_gfx = true;
+               if (cmd->lpac_dispatches > 0 || cmd->lpac_copy_ops > 0)
+                  submit_had_non_ui_gfx = true;
             }
          } else if (do_log && cmd->postfx_split_entry > 0) {
             fprintf(stderr, "[TU_LPAC] sub=%u cb=%u/%u split=%u entries=%u 3d=%d (no lpac prefix)\n",
@@ -593,10 +609,11 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
                                cmd->cs.entries, cmd->postfx_split_entry);
             has_pending_gfx = true;
             result = flush_gfx_chunk(false);
-            if (result != VK_SUCCESS) { mtx_unlock(&device->submit_mutex); goto out; }
+            if (result != VK_SUCCESS) { queue->postfx_active_window = false; mtx_unlock(&device->submit_mutex); goto out; }
             queue->gfx_geom_done_ts = (uint32_t)queue->fence;
             queue->has_gfx_geom_done_ts = true;
             queue->postfx_active_window = true;
+            queue->postfx_submits_since_split = 0;
             submit_had_postfx_split = true;
             if (do_log) {
                fprintf(stderr, "[TU_LPAC] SPLIT sub=%u geom_done_ts=%u partB_entries=%u\n",
@@ -605,7 +622,7 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
             }
             tu_submit_finish(device, submit);
             submit = tu_submit_create(device);
-            if (!submit) { mtx_unlock(&device->submit_mutex); result = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail_create_submit; }
+            if (!submit) { queue->postfx_active_window = false; mtx_unlock(&device->submit_mutex); result = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail_create_submit; }
             /* Part B: 19ms pure screen-space Post-FX */
             submit_add_entries(device, submit, &dump_cmds,
                                cmd->cs.entries + cmd->postfx_split_entry,
@@ -629,11 +646,33 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
 
       result = flush_gfx_chunk(true);
       if (result != VK_SUCCESS) {
+         queue->postfx_active_window = false;
          mtx_unlock(&device->submit_mutex);
          goto out;
       }
 
-      if (!submit_had_postfx_split && submit_had_3d_depth) {
+      if (v2) {
+         /* PONS v135: Bug #2 fix — clear postfx_active_window on ANY intervening
+          * non-UI/Present GFX submit (3D depth, GFX compute, buffer write, image op)
+          * or after >2 intervening UI/Present submits so gfx_geom_done_ts never goes stale. */
+         if (!submit_had_postfx_split && queue->postfx_active_window) {
+            if (do_log && queue->postfx_submits_since_split < 10) {
+               fprintf(stderr, "[TU_LPAC] WIN sub=%u cbs=%u step=%u 3d=%d buf_w=%d\n",
+                       device->submit_count, cmdbuf_count, queue->postfx_submits_since_split,
+                       submit_had_3d_depth ? 1 : 0, submit_had_non_ui_gfx ? 1 : 0);
+            }
+            if (submit_had_3d_depth) {
+               queue->postfx_active_window = false;
+               queue->postfx_submits_since_split = 0;
+            } else if (cmdbuf_count > 0) {
+               queue->postfx_submits_since_split++;
+               if (queue->postfx_submits_since_split > 8) {
+                  queue->postfx_active_window = false;
+                  queue->postfx_submits_since_split = 0;
+               }
+            }
+         }
+      } else if (!submit_had_postfx_split && submit_had_3d_depth) {
          queue->postfx_active_window = false;
       }
 

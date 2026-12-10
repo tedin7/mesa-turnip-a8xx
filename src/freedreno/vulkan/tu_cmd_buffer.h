@@ -997,6 +997,103 @@ struct tu_cmd_buffer
       uint8_t g2_kind;
       uint8_t force;                /* internal executes: 1 orig/copy, 2 fused, 3 probe */
    } pons_c4;
+   /* PONS v131 CS (TU_FUSE_SSR / TU_FUSE_SSAO): primary CS->CS fusion */
+   struct {
+      struct {
+         bool armed, decided;
+         uint64_t seq, prod_id;
+         uint32_t *run_val;
+         uint32_t pred_bit;
+         uint32_t blocks[3], offsets[3];
+         uint32_t W, H, hw_fmt;
+         uint8_t uav_set;
+         uint16_t uav_desc;
+         uint64_t uav_va, uav_lo, uav_hi;
+         uint32_t prod_mask;
+         uint64_t prod_set_iova[MAX_SETS];
+         uint32_t nin;
+         uint64_t in_va[24];
+         const char *btw[8];
+         uint32_t nbtw;
+         const char *why;
+         /* mode 2 skip watch */
+         bool skip_on;
+         uint32_t *skip_val;
+         uint32_t skip_orig;
+         uint64_t skip_seq, skip_va, skip_lo, skip_hi;
+      } p[PONS_CSF_NUM_PAIRS];
+      bool any_armed, any_skip, in_g2;
+      uint32_t fuse_raw; /* compute bindless slots bound by raw iova */
+      /* secondary scan against active primary mode-2 skip ranges */
+      bool sk_mixed[PONS_CSF_NUM_PAIRS];
+      uint32_t sk_hits[PONS_CSF_NUM_PAIRS];
+      uint32_t sk_unscanned[PONS_CSF_NUM_PAIRS];
+      uint64_t sk_seq[PONS_CSF_NUM_PAIRS];
+      struct pons_touch_hit sk_hit[PONS_CSF_NUM_PAIRS];
+   } pons_csf;
+   /* PONS v131 C5 (TU_FUSE_SSR_COPY): RP fs.035d5a95 -> CS cs.0cdb6e2c redirect */
+   struct {
+      /* primary: current render pass candidate + captured SYSMEM MRT0 dwords */
+      bool cur_cand, cur_matched, mrt_captured;
+      uint32_t cur_w, cur_h;
+      uint64_t cur_va, cur_ubwc, cur_lo, cur_hi;
+      bool cur_ubwc_en;
+      uint32_t *mrt_ptrs[9];
+      uint32_t mrt_orig[9];
+      struct tu_cmd_buffer *rp_sec;
+      uint64_t rp_src_va;
+      /* primary: armed after RP ends (waiting for immediate cs.0cdb6e2c) */
+      bool armed, decided;
+      uint64_t seq;
+      uint32_t arm_w, arm_h;
+      uint64_t arm_va, arm_ubwc, arm_lo, arm_hi;
+      bool arm_ubwc_en;
+      /* primary: mode-2 active skip + watch on att0 [skip_lo, skip_hi) */
+      bool skip_on;
+      uint32_t *cs_val;
+      uint64_t skip_seq, skip_lo, skip_hi;
+      uint32_t *skip_mrt_ptrs[9];
+      uint32_t skip_mrt_orig[9];
+      /* secondary: fs.035d5a95 draw info */
+      bool has_draw;
+      uint32_t draw_w, draw_h;
+      uint64_t src_va;
+      /* any: draws scanned against s_c5.watch_* */
+      bool sk_mixed;
+      uint32_t sk_hits, sk_unscanned;
+      uint64_t sk_seq;
+      struct pons_touch_hit sk_hit;
+      /* primary: G2 replay recursion guard */
+      bool in_g2;
+   } pons_c5;
+   /* PONS v133 SSR-Blur (TU_FUSE_SSR_BLUR): primary 0675->0676 2D LDS fusion */
+   struct {
+      bool armed, decided;
+      uint64_t seq, prod_id;
+      uint32_t *run_val;
+      uint32_t W, H;
+      uint64_t uav_va, in_va;
+      uint8_t prod_set;
+      uint16_t uav_desc;
+      uint64_t prod_set_iova;
+      uint32_t nbtw;
+      const char *btw[8];
+      const char *why;
+      /* Mode-2 multi-mip skip watches (all 5 mips watched independently) */
+      struct {
+         bool on;
+         uint32_t *val;
+         uint32_t orig;
+         uint64_t seq, va, lo, hi;
+      } skips[8];
+      bool any_armed, any_skip, in_fused, in_g2;
+      uint32_t fuse_raw;
+      /* Secondary cmdbuf scan state against active skipped mips */
+      uint64_t sk_seq[8];
+      uint32_t sk_hits[8], sk_unscanned[8];
+      bool sk_mixed[8];
+      struct pons_touch_hit sk_hit[8];
+   } pons_sb;
    /* PONS v129 C2h: the bound graphics pipeline, for its static blend state */
    const struct tu_pipeline *pons_gfx_pipeline;
    uint32_t lpac_post_seal_disp;
@@ -1008,6 +1105,20 @@ struct tu_cmd_buffer
    uint8_t lpac_trace_len;
    bool lpac_trace_done;
    bool has_3d_scene_depth_rp;
+   /* PONS v135: LPAC v2 + Cloth/Skinning pass-through state */
+   BITMASK_ENUM(tu_cmd_flush_bits) lpac_flush_bits;
+   bool lpac_saw_img_xfer;
+   bool lpac_has_gfx_side_ops;
+   bool lpac_has_gfx_compute;
+   bool lpac_has_gfx_buf_write;
+   bool lpac_has_gfx_img_op;
+   bool lpac_b2i_src_overflow;
+   uint32_t lpac_b2i_src_count;
+   uint64_t lpac_b2i_src_lo[16];
+   uint64_t lpac_b2i_src_hi[16];
+   uint32_t lpac_cloth_dispatches;
+   uint32_t lpac_bypassed_img_xfers;
+   const char *lpac_seal_reason;
    uint32_t vsc_prim_strm_pitch;
    uint32_t vsc_draw_strm_offset, vsc_draw_strm_size_offset;
    uint32_t vsc_prim_strm_offset, vsc_state_offset;
@@ -1240,6 +1351,13 @@ struct tu_vis_stream_patchpoint_cs {
 };
 
 void tu_lpac_seal(struct tu_cmd_buffer *cmd);
+static inline void tu_lpac_seal_why(struct tu_cmd_buffer *cmd, const char *reason) {
+   if (!cmd->lpac_sealed) {
+      if (!cmd->lpac_seal_reason)
+         cmd->lpac_seal_reason = reason;
+      tu_lpac_seal(cmd);
+   }
+}
 void pons_lpac_trace(struct tu_cmd_buffer *cmd, const char *tag);
 /* PONS v127b: record ops for the C1/C2 fusion guards whenever a fusion is
  * armed and undecided, not only when TU_LPAC_LOG is on. */
@@ -1248,8 +1366,19 @@ void pons_lpac_trace(struct tu_cmd_buffer *cmd, const char *tag);
    ((c)->pons_c2.armed && !(c)->pons_c2.decided) || \
    ((c)->pons_c4.armed && !(c)->pons_c4.decided) || \
    ((c)->pons_c2b.armed && !(c)->pons_c2b.decided) || \
-   (c)->pons_c2.skip_on)   /* PONS v128 C4; PONS v129 C2h: skipped producer RT;
-                            * PONS v130 C2b: MB#2 armed */
+   (c)->pons_c2.skip_on || \
+   (c)->pons_csf.any_armed || (c)->pons_csf.any_skip || \
+   ((c)->pons_c5.armed && !(c)->pons_c5.decided) || \
+   (c)->pons_c5.skip_on || \
+   (c)->pons_sb.any_armed || (c)->pons_sb.any_skip)   /* PONS v128-v133 C1/C2/C2h/C2b/C4/CSF/C5/SB */
+/* PONS v133 SSR-Blur: watch hooks */
+void pons_sb_on_op(struct tu_cmd_buffer *cmd, const char *tag);
+void pons_sb_on_xfer(struct tu_cmd_buffer *cmd, const char *op,
+                     const struct tu_image *src, const struct tu_image *dst);
+/* PONS v131 CS: primary CS->CS watch hooks */
+void pons_csf_on_op(struct tu_cmd_buffer *cmd, const char *tag);
+void pons_csf_on_xfer(struct tu_cmd_buffer *cmd, const char *op,
+                      const struct tu_image *src, const struct tu_image *dst);
 /* PONS v130 C2b: commands recorded between MB#2's pass and the consumer */
 void pons_c2b_on_op(struct tu_cmd_buffer *cmd, const char *tag);
 /* PONS v128 C4: commands / image transfers recorded while a copy is armed */
@@ -1260,6 +1389,12 @@ void pons_c4_on_xfer(struct tu_cmd_buffer *cmd, const struct tu_image *src,
 void pons_c2h_on_op(struct tu_cmd_buffer *cmd, const char *tag);
 void pons_c2h_on_xfer(struct tu_cmd_buffer *cmd, const char *op,
                       const struct tu_image *src, const struct tu_image *dst);
+/* PONS v131 C5: SSR copy redirect watch hooks + view registry */
+void pons_c5_on_op(struct tu_cmd_buffer *cmd, const char *tag);
+void pons_c5_on_xfer(struct tu_cmd_buffer *cmd, const char *op,
+                     const struct tu_image *src, const struct tu_image *dst);
+void pons_c5_iview_add(const struct tu_image_view *iview);
+void pons_c5_iview_del(const struct tu_image_view *iview);
 void pons_lpac_trace_print(struct tu_cmd_buffer *cmd, unsigned sub, unsigned cb);
 
 /* PONS v121 G1: TU_RES_TRACE=1 resource-identity trace (tu_cmd_buffer.cc).

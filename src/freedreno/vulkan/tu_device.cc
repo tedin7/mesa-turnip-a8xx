@@ -145,6 +145,8 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
       "TU_NIR_SINK", "TU_POSTSCHED_OPT", "TU_UNIFORM_LDS",
       "TU_TIGHT_CS_SCHED", "TU_FS_RR", "TU_TREE_BALANCE",
       "TU_V123_CS", "TU_V123_CLOTH", "TU_V123_OPT", "TU_V124_CLOTH",
+      "TU_V134_TILE", "TU_V134_LIGHT", "TU_CLOTH_LDS10K",
+      "TU_OPT_HIST", /* PONS v131 CS */
       "tu_emulate_alpha_to_coverage",
    };
    for (unsigned i = 0; i < ARRAY_SIZE(pons_cache_envs); i++) {
@@ -3240,6 +3242,11 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    global->dbg_gmem_taken_stores = 0;
 
    global->zero_64b = 0;
+   /* PONS v135: LPAC v2 2-dword CP_NOP IB1 for empty-GFX LPAC sync submits */
+   global->lpac_nop_ib[0] = pm4_pkt7_hdr(CP_NOP, 1);
+   global->lpac_nop_ib[1] = 0;
+   global->lpac_nop_ib[2] = pm4_pkt7_hdr(CP_NOP, 0);
+   global->lpac_nop_ib[3] = 0;
 
    for (int i = 0; i < TU_BORDER_COLOR_BUILTIN; i++) {
       VkClearColorValue border_color = vk_border_color_value(static_cast<VkBorderColor>(i));

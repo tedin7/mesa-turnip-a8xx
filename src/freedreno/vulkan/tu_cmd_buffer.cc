@@ -1425,6 +1425,7 @@ tu6_emit_mrt(struct tu_cmd_buffer *cmd,
 
    enum a6xx_format mrt0_format = FMT6_NONE;
 
+   {
    tu_crb crb = cs->crb(10 * MAX_RTS + 6);
 
    uint32_t written = 0;
@@ -1510,6 +1511,49 @@ tu6_emit_mrt(struct tu_cmd_buffer *cmd,
    crb.add(A6XX_SP_SRGB_CNTL(.dword = subpass->srgb_cntl));
    unsigned layers = MAX2(fb->layers, util_logbase2(subpass->multiview_mask) + 1);
    crb.add(GRAS_CL_ARRAY_SIZE(CHIP, layers - 1));
+   }
+
+   /* PONS v131 C5: emit a patchable 9-reg SYSMEM MRT0 block in draw_cs so that
+    * if cs.0cdb6e2c immediately follows with src == att0, we can redirect MRT0
+    * directly to cs.0cdb6e2c's dst mip 0 in-place (and restore on any later
+    * reader of att0).  Zero packets when TU_FUSE_SSR_COPY is unset. */
+   if (__builtin_expect(pons_c5_mode() != 0, 0) &&
+       cmd->pons_c5.cur_cand && !cmd->pons_c5.in_g2 &&
+       subpass->color_count == 1 &&
+       subpass->color_attachments[0].attachment != VK_ATTACHMENT_UNUSED &&
+       cmd->vk.dynamic_graphics_state.cal.color_map[0] == 0) {
+      const uint32_t a = subpass->color_attachments[0].attachment;
+      const struct tu_image_view *iview = cmd->state.attachments[a];
+      if (iview && iview->view.base_addr == cmd->pons_c5.cur_va) {
+         const uint64_t baddr = tu_layer_address(&iview->view, 0);
+         const uint64_t faddr = tu_layer_flag_address(&iview->view, 0);
+         tu_cs_reserve(cs, 20);
+         uint32_t *base = cs->cur;
+         {
+            tu_crb pcrb = cs->crb(9);
+            pcrb.add(RB_MRT_BUF_INFO(CHIP, 0, .dword = iview->view.RB_MRT_BUF_INFO));
+            pcrb.add(A6XX_RB_MRT_PITCH(0, iview->view.pitch));
+            pcrb.add(A6XX_RB_MRT_ARRAY_PITCH(0, iview->view.layer_size));
+            pcrb.add(A6XX_RB_MRT_BASE(0, .qword = baddr));
+            pcrb.add(A6XX_SP_PS_MRT_REG(0, .dword = iview->view.SP_PS_MRT_REG));
+            pcrb.add(A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0, .qword = faddr));
+            pcrb.add(A6XX_RB_COLOR_FLAG_BUFFER_PITCH(0, .dword = iview->view.FLAG_BUFFER_PITCH));
+         }
+         /* Verify CP_CONTEXT_REG_BUNCH layout: [hdr, reg0, val0, ..., reg8, val8] */
+         if (cs->cur == base + 19 &&
+             base[8] == (uint32_t) baddr && base[10] == (uint32_t) (baddr >> 32) &&
+             base[14] == (uint32_t) faddr && base[16] == (uint32_t) (faddr >> 32)) {
+            static const unsigned idx[9] = { 2, 4, 6, 8, 10, 12, 14, 16, 18 };
+            for (unsigned k = 0; k < 9; k++) {
+               cmd->pons_c5.mrt_ptrs[k] = &base[idx[k]];
+               cmd->pons_c5.mrt_orig[k] = base[idx[k]];
+            }
+            cmd->pons_c5.mrt_captured = true;
+         } else {
+            cmd->pons_c5.mrt_captured = false;
+         }
+      }
+   }
 }
 
 struct tu_bin_size_params {
@@ -2976,6 +3020,9 @@ tu6_init_lpac_cs(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
          .cs_uav = true,
          .cs_shared_const = true,
          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff));
+   /* PONS v135: LPAC v2 Bug #3 fix — start every LPAC IB1 with clean CS bindless caches */
+   if (pons_lpac_v2())
+      tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
    tu_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
    tu_cs_emit_wfi(cs);
 }
@@ -2986,16 +3033,26 @@ static void
 tu6_emit_lpac_flushes_impl(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
 {
    struct tu_cache_state *cache = &cmd->state.cache;
-   BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits;
-   if (!flushes)
-      return;
    BITMASK_ENUM(tu_cmd_flush_bits) lpac_mask =
       TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_CACHE_INVALIDATE |
       TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE |
       TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_WAIT_FOR_ME |
       TU_CMD_FLAG_WAIT_MEM_WRITES | TU_CMD_FLAG_CCHE_INVALIDATE;
-   BITMASK_ENUM(tu_cmd_flush_bits) lf = flushes & lpac_mask;
-   cache->flush_bits &= ~lpac_mask;
+   BITMASK_ENUM(tu_cmd_flush_bits) lf = (enum tu_cmd_flush_bits)0;
+   if (pons_lpac_v2() && cmd->lpac_has_gfx_side_ops) {
+      /* PONS v135: bypassed GFX ops (COPY_BUF2IMG/Qstat/SetEvent2) are already
+       * recorded on cmd->cs; consume only LPAC's mirrored flush bits so cmd->cs
+       * never loses its own barrier flushes. */
+      lf = cmd->lpac_flush_bits & lpac_mask;
+      cmd->lpac_flush_bits = (enum tu_cmd_flush_bits)0;
+   } else {
+      BITMASK_ENUM(tu_cmd_flush_bits) flushes = cache->flush_bits | cmd->lpac_flush_bits;
+      lf = flushes & lpac_mask;
+      cache->flush_bits &= ~lpac_mask;
+      cmd->lpac_flush_bits = (enum tu_cmd_flush_bits)0;
+   }
+   if (!lf)
+      return;
 
    if (lf & TU_CMD_FLAG_CACHE_CLEAN) {
       tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
@@ -3041,6 +3098,8 @@ tu_lpac_seal_impl(struct tu_cmd_buffer *cmd)
    tu_cs_end(&cmd->lpac_cs);
 
    cmd->state.cache.flush_bits |= TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_WAIT_FOR_IDLE;
+   if (pons_lpac_v2())
+      cmd->state.cache.flush_bits |= TU_CMD_FLAG_CCHE_INVALIDATE;
    cmd->state.cs_pipeline_dirty = true;
    cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
 }
@@ -3148,9 +3207,17 @@ pons_lpac_trace(struct tu_cmd_buffer *cmd, const char *tag)
       pons_c4_on_op(cmd, tag);
    if (__builtin_expect(cmd->pons_c2.skip_on, 0))   /* PONS v129 C2h */
       pons_c2h_on_op(cmd, tag);
+   if (__builtin_expect((cmd->pons_csf.any_armed || cmd->pons_csf.any_skip) && !cmd->pons_csf.in_g2, 0)) /* PONS v131 CS */
+      pons_csf_on_op(cmd, tag);
    if (__builtin_expect(cmd->pons_c2b.armed && !cmd->pons_c2b.decided &&
                         cmd->pons_c2b.ended, 0))   /* PONS v130 C2b */
       pons_c2b_on_op(cmd, tag);
+   if (__builtin_expect((cmd->pons_c5.armed && !cmd->pons_c5.decided) ||
+                        cmd->pons_c5.skip_on, 0))   /* PONS v131 C5 */
+      pons_c5_on_op(cmd, tag);
+   if (__builtin_expect((cmd->pons_sb.any_armed || cmd->pons_sb.any_skip) &&
+                        !cmd->pons_sb.in_fused && !cmd->pons_sb.in_g2, 0))   /* PONS v133 SSR-Blur */
+      pons_sb_on_op(cmd, tag);
    if (cmd->pons_c1.armed && !cmd->pons_c1.decided && !cmd->pons_c1.rp_seen) {
       cmd->pons_c1.btw[cmd->pons_c1.nbtw & 7] = tag;
       cmd->pons_c1.nbtw++;
@@ -5938,6 +6005,13 @@ pons_rt_xfer(struct tu_cmd_buffer *cmd, const char *op,
       pons_c4_on_xfer(cmd, src, dst);
    if (__builtin_expect(cmd->pons_c2.skip_on, 0))   /* PONS v129 C2h */
       pons_c2h_on_xfer(cmd, op, src, dst);
+   if (__builtin_expect((cmd->pons_c5.armed && !cmd->pons_c5.decided) ||
+                        cmd->pons_c5.skip_on, 0))   /* PONS v131 C5 */
+      pons_c5_on_xfer(cmd, op, src, dst);
+   if (__builtin_expect(cmd->pons_csf.any_skip, 0))   /* PONS v131 CS */
+      pons_csf_on_xfer(cmd, op, src, dst);
+   if (__builtin_expect(cmd->pons_sb.any_skip, 0))   /* PONS v133 SSR-Blur */
+      pons_sb_on_xfer(cmd, op, src, dst);
    if (!pons_rt_on() || s_rt.state != 1)
       return;
    pthread_mutex_lock(&s_rt.mtx);
@@ -5961,13 +6035,15 @@ pons_rt_xfer(struct tu_cmd_buffer *cmd, const char *op,
 static void
 tu_clean_all_pending(struct tu_cache_state *cache);
 
+static void pons_c5_on_render(struct tu_cmd_buffer *cmd, bool is_sysmem);
+
 template <chip CHIP>
 void
 tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
               const VkOffset2D *fdm_offsets)
 {
    if (__builtin_expect(!cmd_buffer->lpac_sealed, 0))
-      tu_lpac_seal(cmd_buffer);
+      tu_lpac_seal_why(cmd_buffer, "RP");
    if (__builtin_expect(PONS_FUSE_WATCH(cmd_buffer), 0)) {
       pons_lpac_trace(cmd_buffer, "RP");
       if (pons_lpac_log_enabled())
@@ -6028,6 +6104,8 @@ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
 
    tu_autotune::rp_ctx_t rp_ctx = NULL;
    bool is_sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
+   if (__builtin_expect(cmd_buffer->pons_c5.cur_cand, 0))   /* PONS v131 C5 */
+      pons_c5_on_render(cmd_buffer, is_sysmem);
    uint64_t rp_iova0 = 0, rp_iova1 = 0;
    bool rp_timed = false;
    if (__builtin_expect(pons_rp_timing_enabled(), 0)) {
@@ -6273,6 +6351,17 @@ tu_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd_buffer->lpac_started = false;
    cmd_buffer->lpac_sealed = true;
    cmd_buffer->has_3d_scene_depth_rp = false;
+   cmd_buffer->lpac_flush_bits = (enum tu_cmd_flush_bits)0;
+   cmd_buffer->lpac_saw_img_xfer = false;
+   cmd_buffer->lpac_has_gfx_side_ops = false;
+   cmd_buffer->lpac_has_gfx_compute = false;
+   cmd_buffer->lpac_has_gfx_buf_write = false;
+   cmd_buffer->lpac_has_gfx_img_op = false;
+   cmd_buffer->lpac_b2i_src_overflow = false;
+   cmd_buffer->lpac_b2i_src_count = 0;
+   cmd_buffer->lpac_cloth_dispatches = 0;
+   cmd_buffer->lpac_bypassed_img_xfers = 0;
+   cmd_buffer->lpac_seal_reason = NULL;
    tu_cs_reset(&cmd_buffer->draw_cs);
    tu_cs_reset(&cmd_buffer->tile_store_cs);
    tu_cs_reset(&cmd_buffer->draw_epilogue_cs);
@@ -6404,12 +6493,26 @@ tu_cmd_buffer_begin(struct tu_cmd_buffer *cmd_buffer,
    cmd_buffer->lpac_ts_ops = 0;
    cmd_buffer->lpac_trace_len = 0;
    cmd_buffer->lpac_trace_done = false;
+   cmd_buffer->lpac_flush_bits = (enum tu_cmd_flush_bits)0;
+   cmd_buffer->lpac_saw_img_xfer = false;
+   cmd_buffer->lpac_has_gfx_side_ops = false;
+   cmd_buffer->lpac_has_gfx_compute = false;
+   cmd_buffer->lpac_has_gfx_buf_write = false;
+   cmd_buffer->lpac_has_gfx_img_op = false;
+   cmd_buffer->lpac_b2i_src_overflow = false;
+   cmd_buffer->lpac_b2i_src_count = 0;
+   cmd_buffer->lpac_cloth_dispatches = 0;
+   cmd_buffer->lpac_bypassed_img_xfers = 0;
+   cmd_buffer->lpac_seal_reason = NULL;
    if (__builtin_expect(pons_rt_on(), 0))   /* PONS v121 G1 */
       pons_rt_cmd_begin(cmd_buffer);
    memset(&cmd_buffer->pons_c1, 0, sizeof(cmd_buffer->pons_c1));   /* PONS v122 C1 */
    memset(&cmd_buffer->pons_c2, 0, sizeof(cmd_buffer->pons_c2));   /* PONS v127 C2 */
    memset(&cmd_buffer->pons_c2b, 0, sizeof(cmd_buffer->pons_c2b));   /* PONS v130 C2b */
    memset(&cmd_buffer->pons_c4, 0, sizeof(cmd_buffer->pons_c4));   /* PONS v128 C4 */
+   memset(&cmd_buffer->pons_c5, 0, sizeof(cmd_buffer->pons_c5));   /* PONS v131 C5 */
+   memset(&cmd_buffer->pons_csf, 0, sizeof(cmd_buffer->pons_csf)); /* PONS v131 CS */
+   memset(&cmd_buffer->pons_sb, 0, sizeof(cmd_buffer->pons_sb));   /* PONS v133 SSR-Blur */
    cmd_buffer->pons_gfx_pipeline = NULL;   /* PONS v129 C2h */
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
        pons_lpac_mode() > 0 &&
@@ -8537,7 +8640,8 @@ pons_fuse_sets_touch(struct tu_cmd_buffer *cmd, VkPipelineBindPoint bp, uint64_t
 {
    struct tu_descriptor_state *ds = &cmd->descriptors[bp];
    const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
-   const uint32_t raw = bp == VK_PIPELINE_BIND_POINT_GRAPHICS ? cmd->pons_c2.fuse_raw : 0;
+   const uint32_t raw = bp == VK_PIPELINE_BIND_POINT_GRAPHICS ? cmd->pons_c2.fuse_raw
+                                                              : (cmd->pons_csf.fuse_raw | cmd->pons_sb.fuse_raw);
    const uint32_t dbuf =   /* PONS v129c */
       cmd->pons_c2.dbuf_mask[bp == VK_PIPELINE_BIND_POINT_GRAPHICS ? 0 : 1];
    unsigned hits = 0, scanned = 0;
@@ -9365,6 +9469,1142 @@ pons_c2h_on_xfer(struct tu_cmd_buffer *cmd, const char *op, const struct tu_imag
 }
 /* ==== end PONS v129 C2h (readers) ========================================= */
 
+/* ==== PONS v131 CS (TU_FUSE_SSR / TU_FUSE_SSAO, common & watch) ===========
+ * Primary CS->CS fusion:
+ *  - Producer dispatch runs under a host-patchable CP_REG_TEST predicate bit
+ *    (PONS_CSF_PRED_BASE + pair: 11u for SSR, 12u for SSAO).
+ *  - Only barriers / timestamps / queries are allowed between producer & consumer.
+ *  - Consumer dispatch verifies matching grid/offset, exact UAV iova match on
+ *    a SAMPLED_IMAGE descriptor, NEAREST sampler (for SSR), no output aliasing,
+ *    and dispatches the fused CS (mode 1 keeps producer running; mode 2 skips
+ *    producer by zeroing *run_val and watches for any later reader/transfer/RP
+ *    touching the skipped UAV; mode 9 keeps original path and replays original
+ *    vs fused consumer into linear host-visible scratch UAVs for byte-exact G2). */
+#define PONS_CSF_PRED_BASE 11u
+
+static struct {
+   std::mutex mtx;
+   uint64_t next_seq[PONS_CSF_NUM_PAIRS];
+   uint64_t fused[PONS_CSF_NUM_PAIRS];
+   uint64_t materialised[PONS_CSF_NUM_PAIRS];
+   uint64_t restored[PONS_CSF_NUM_PAIRS];
+   /* mode-2 active skip watch ranges for secondary draw scanning */
+   uint64_t watch_seq[PONS_CSF_NUM_PAIRS];
+   uint64_t watch_lo[PONS_CSF_NUM_PAIRS];
+   uint64_t watch_hi[PONS_CSF_NUM_PAIRS];
+} s_csfa;
+
+static void
+pons_csf_refresh_flags(struct tu_cmd_buffer *cmd)
+{
+   bool aa = false, as = false;
+   for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+      if (cmd->pons_csf.p[p].armed && !cmd->pons_csf.p[p].decided)
+         aa = true;
+      if (cmd->pons_csf.p[p].skip_on)
+         as = true;
+   }
+   cmd->pons_csf.any_armed = aa;
+   cmd->pons_csf.any_skip = as;
+}
+
+static void
+pons_csf_decision(struct tu_cmd_buffer *cmd, int pair, bool fused, const char *why)
+{
+   uint64_t f, m;
+   {
+      std::lock_guard<std::mutex> g(s_csfa.mtx);
+      if (fused)
+         s_csfa.fused[pair]++;
+      else
+         s_csfa.materialised[pair]++;
+      f = s_csfa.fused[pair];
+      m = s_csfa.materialised[pair];
+   }
+   if (pons_csf_log_on(pair) || (!fused && m <= 8) || (fused && f <= 4))
+      fprintf(stderr, "[%s] #%llu %s%s%s (fused=%llu materialised=%llu)\n",
+              pons_csf_pair_name(pair), (unsigned long long) cmd->pons_csf.p[pair].seq,
+              fused ? "FUSED" : "MATERIALISED",
+              why ? ": " : "", why ? why : "",
+              (unsigned long long) f, (unsigned long long) m);
+}
+
+static void
+pons_csf_unwatch(int pair, uint64_t seq)
+{
+   std::lock_guard<std::mutex> g(s_csfa.mtx);
+   if (s_csfa.watch_seq[pair] == seq) {
+      s_csfa.watch_seq[pair] = 0;
+      s_csfa.watch_lo[pair] = 0;
+      s_csfa.watch_hi[pair] = 0;
+   }
+}
+
+static void
+pons_csf_restore(struct tu_cmd_buffer *cmd, int pair, const char *why)
+{
+   auto &st = cmd->pons_csf.p[pair];
+   if (!st.skip_on)
+      return;
+   st.skip_on = false;
+   *st.skip_val = st.skip_orig;
+   pons_csf_unwatch(pair, st.skip_seq);
+   pons_csf_refresh_flags(cmd);
+   uint64_t n;
+   {
+      std::lock_guard<std::mutex> g(s_csfa.mtx);
+      n = ++s_csfa.restored[pair];
+   }
+   if (pons_csf_log_on(pair) || n <= 8 || !(n & 1023))
+      fprintf(stderr, "[%s] #%llu RESTORED (%s; restored=%llu)\n",
+              pons_csf_pair_name(pair), (unsigned long long) st.skip_seq,
+              why ? why : "?", (unsigned long long) n);
+}
+
+static bool
+pons_csf_tag_allowed_between(const char *t)
+{
+   if (!t)
+      return false;
+   return t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' ||
+          !strcmp(t, "TS") ||
+          !strcmp(t, "tu_CmdBeginQueryIndexedEXT") ||
+          !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+          !strcmp(t, "tu_CmdResetQueryPool") ||
+          !strcmp(t, "tu_CmdWriteTimestamp2") ||
+          !strcmp(t, "tu_CmdWriteBufferMarker2AMD");
+}
+
+static void
+pons_csf_check_rp(struct tu_cmd_buffer *cmd, const VkRenderingInfo *ri)
+{
+   if (!cmd->pons_csf.any_skip || !ri)
+      return;
+   for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+      auto &st = cmd->pons_csf.p[p];
+      if (!st.skip_on)
+         continue;
+      for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+         VK_FROM_HANDLE(tu_image_view, iv, ri->pColorAttachments[i].imageView);
+         if (iv && iv->image &&
+             iv->image->iova <= st.skip_va &&
+             st.skip_va < iv->image->iova + iv->image->total_size) {
+            pons_csf_restore(cmd, p, "later dynamic render pass uses skipped UAV as color attachment");
+            break;
+         }
+      }
+      if (st.skip_on && ri->pDepthAttachment) {
+         VK_FROM_HANDLE(tu_image_view, iv, ri->pDepthAttachment->imageView);
+         if (iv && iv->image &&
+             iv->image->iova <= st.skip_va &&
+             st.skip_va < iv->image->iova + iv->image->total_size)
+            pons_csf_restore(cmd, p, "later dynamic render pass uses skipped UAV as depth attachment");
+      }
+   }
+}
+
+template <chip CHIP>
+static void
+pons_csf_scan_draw(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      if (!cmd->pons_csf.any_skip)
+         return;
+      for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+         auto &st = cmd->pons_csf.p[p];
+         if (!st.skip_on)
+            continue;
+         struct pons_touch_hit h = {};
+         if (pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        st.skip_lo, st.skip_hi, 0, NULL, &h)) {
+            pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+            pons_csf_restore(cmd, p, pons_c2h_why(cmd, "primary draw reads skipped CS UAV", NULL, &h));
+         }
+      }
+      return;
+   }
+   uint64_t seq[PONS_CSF_NUM_PAIRS], lo[PONS_CSF_NUM_PAIRS], hi[PONS_CSF_NUM_PAIRS];
+   {
+      std::lock_guard<std::mutex> g(s_csfa.mtx);
+      for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+         seq[p] = s_csfa.watch_seq[p];
+         lo[p] = s_csfa.watch_lo[p];
+         hi[p] = s_csfa.watch_hi[p];
+      }
+   }
+   for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+      if (pons_csf_mode(p) != 2)
+         continue;
+      if (!seq[p]) {
+         cmd->pons_csf.sk_unscanned[p]++;
+         continue;
+      }
+      if (cmd->pons_csf.sk_seq[p] && cmd->pons_csf.sk_seq[p] != seq[p])
+         cmd->pons_csf.sk_mixed[p] = true;
+      cmd->pons_csf.sk_seq[p] = seq[p];
+      struct pons_touch_hit h = {};
+      if (pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                     lo[p], hi[p], 0, NULL, &h)) {
+         if (!cmd->pons_csf.sk_hit[p].kind) {
+            pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+            cmd->pons_csf.sk_hit[p] = h;
+         }
+         cmd->pons_csf.sk_hits[p]++;
+      }
+   }
+}
+
+static void
+pons_csf_on_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec)
+{
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++)
+         cmd->pons_csf.sk_unscanned[p]++;
+      return;
+   }
+   if (!cmd->pons_csf.any_skip || cmd->pons_csf.in_g2)
+      return;
+   for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+      auto &st = cmd->pons_csf.p[p];
+      if (!st.skip_on)
+         continue;
+      const uint64_t n = st.skip_seq;
+      const char *why = NULL;
+      const struct pons_touch_hit *h = NULL;
+      if (!(sec->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+         why = "non-render-pass secondary executed after skipped CS producer";
+      } else if (sec->pons_csf.sk_hits[p] && sec->pons_csf.sk_seq[p] == n &&
+                 !sec->pons_csf.sk_mixed[p]) {
+         why = "draw in later secondary reads skipped CS UAV";
+         h = &sec->pons_csf.sk_hit[p];
+      } else if (sec->pons_csf.sk_unscanned[p] || sec->pons_csf.sk_mixed[p] ||
+                 (sec->state.rp.drawcall_count && sec->pons_csf.sk_seq[p] != n)) {
+         why = "later secondary with draws not scanned against skipped CS UAV";
+      }
+      if (why)
+         pons_csf_restore(cmd, p, h ? pons_c2h_why(cmd, why, sec, h) : why);
+   }
+}
+
+void
+pons_csf_on_op(struct tu_cmd_buffer *cmd, const char *t)
+{
+   if (!t || cmd->pons_csf.in_g2)
+      return;
+   /* 1. Check armed pairs waiting for their consumer */
+   if (cmd->pons_csf.any_armed) {
+      for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+         auto &st = cmd->pons_csf.p[p];
+         if (!st.armed || st.decided)
+            continue;
+         st.btw[st.nbtw & 7] = t;
+         st.nbtw++;
+         if (!pons_csf_tag_allowed_between(t) || st.nbtw > 8) {
+            static __thread char s_op[96];
+            snprintf(s_op, sizeof(s_op), "intervening op %s (n=%u)", t, st.nbtw);
+            st.decided = true;
+            st.armed = false;
+            pons_csf_decision(cmd, p, false, s_op);
+         }
+      }
+      pons_csf_refresh_flags(cmd);
+   }
+   /* 2. Check active mode-2 skip slots against subsequent ops */
+   if (!cmd->pons_csf.any_skip)
+      return;
+   if (!strcmp(t, "RP")) {
+      const struct tu_render_pass *pass = cmd->state.pass;
+      for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+         auto &st = cmd->pons_csf.p[p];
+         if (!st.skip_on)
+            continue;
+         for (uint32_t a = 0; pass && cmd->state.attachments && a < pass->attachment_count; a++) {
+            const struct tu_image_view *iv = cmd->state.attachments[a];
+            if (iv && iv->image &&
+                iv->image->iova <= st.skip_va &&
+                st.skip_va < iv->image->iova + iv->image->total_size) {
+               pons_csf_restore(cmd, p, "render pass uses skipped CS UAV as attachment");
+               break;
+            }
+         }
+      }
+      return;
+   }
+   if (t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' || !strcmp(t, "TS") ||
+       !strcmp(t, "c") || !strcmp(t, "C") || !strcmp(t, "tu_CmdExecuteCommands") ||
+       !strcmp(t, "tu_CmdBeginQueryIndexedEXT") || !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+       !strcmp(t, "tu_CmdResetQueryPool") || !strcmp(t, "tu_CmdCopyQueryPoolResults") ||
+       !strcmp(t, "tu_CmdSetEvent2") || !strcmp(t, "tu_CmdResetEvent2") ||
+       !strcmp(t, "tu_CmdWaitEvents2") || !strcmp(t, "tu_CmdWriteBufferMarker2AMD") ||
+       !strcmp(t, "tu_CmdCopyBuffer2") || !strcmp(t, "tu_CmdUpdateBuffer") ||
+       !strcmp(t, "tu_cmd_fill_buffer") || !strcmp(t, "tu_CmdFillBuffer") ||
+       !strcmp(t, "tu_CmdBeginConditionalRenderingEXT") ||
+       !strcmp(t, "tu_CmdBlitImage2") || !strcmp(t, "tu_CmdCopyBufferToImage2") ||
+       !strcmp(t, "tu_CmdCopyImageToBuffer2") || !strcmp(t, "tu_CmdCopyImage2") ||
+       !strcmp(t, "tu_CmdResolveImage2") || !strcmp(t, "tu_CmdClearColorImage") ||
+       !strcmp(t, "tu_CmdClearDepthStencilImage"))
+      return;
+   if (!strcmp(t, "d") || !strcmp(t, "D") || !strcmp(t, "di")) {
+      for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+         auto &st = cmd->pons_csf.p[p];
+         if (!st.skip_on)
+            continue;
+         struct pons_touch_hit h = {};
+         if (TU_CALLX(cmd->device, pons_fuse_sets_touch)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                         st.skip_lo, st.skip_hi, 0, NULL, &h)) {
+            pons_c2h_hit_ctx(cmd, MESA_SHADER_COMPUTE, &h);
+            pons_csf_restore(cmd, p, pons_c2h_why(cmd, "later dispatch reads skipped CS UAV", NULL, &h));
+         }
+      }
+      return;
+   }
+   static __thread char s_unk[96];
+   snprintf(s_unk, sizeof(s_unk), "unmodelled command %s after skipped CS producer", t);
+   for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++)
+      if (cmd->pons_csf.p[p].skip_on)
+         pons_csf_restore(cmd, p, s_unk);
+}
+
+void
+pons_csf_on_xfer(struct tu_cmd_buffer *cmd, const char *op,
+                 const struct tu_image *src, const struct tu_image *dst)
+{
+   (void) dst;
+   if (!cmd->pons_csf.any_skip || !src)
+      return;
+   for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+      auto &st = cmd->pons_csf.p[p];
+      if (!st.skip_on)
+         continue;
+      if (src->iova <= st.skip_va && st.skip_va < src->iova + src->total_size) {
+         static __thread char s_xf[96];
+         snprintf(s_xf, sizeof(s_xf), "transfer %s reads skipped CS UAV", op ? op : "?");
+         pons_csf_restore(cmd, p, s_xf);
+      }
+   }
+}
+
+static void
+pons_csf_on_end_cmdbuf(struct tu_cmd_buffer *cmd)
+{
+   for (int p = 0; p < PONS_CSF_NUM_PAIRS; p++) {
+      auto &st = cmd->pons_csf.p[p];
+      if (st.armed && !st.decided) {
+         st.decided = true;
+         pons_csf_decision(cmd, p, false, st.why ? st.why : "no consumer dispatch before vkEndCommandBuffer");
+      }
+      st.armed = false;
+      if (st.skip_on) {
+         pons_csf_unwatch(p, st.skip_seq);
+         st.skip_on = false;
+      }
+   }
+   cmd->pons_csf.any_armed = false;
+   cmd->pons_csf.any_skip = false;
+}
+/* ==== end PONS v131 CS (common & watch) =================================== */
+
+
+
+/* ==== PONS v131 C5: SSR full-res RGBA16F copy redirect (TU_FUSE_SSR_COPY) ==
+ * Eliminates the 132 MB RGBA16F copy RP fs.035d5a95cdab -> CS cs.0cdb6e2c:
+ *  - Mode 1 (safe): validates arm/match/watch, keeps RP + CS untouched.
+ *  - Mode 2 (aggressive): patches the 9 SYSMEM MRT0 dwords emitted in draw_cs
+ *    by RP fs.035d5a95 to write directly into cs.0cdb6e2c's dst image (mip 0),
+ *    flushes CCU->UCHE/TP, and skips cs.0cdb6e2c under PONS_C5_PRED_CS (bit 16).
+ *    Watches att0 [skip_lo, skip_hi) for any later reader in the same primary
+ *    cmdbuf (C2h-style); if read, restores the 9 original MRT0 dwords and sets
+ *    *cs_val = (1u << PONS_C5_PRED_CS) so original RP -> CS runs cleanly.
+ *  - Mode 9 (G2): original RP -> CS runs untouched; every N frames, replays
+ *    RP fs.035d5a95 into a scratch UBWC mip-0 image matching dst's layout,
+ *    copies both to host-visible linear RGBA16F images, and compares all W*H
+ *    pixels bit-for-bit on the CPU.
+ * ========================================================================= */
+#define PONS_C5_PRED_CS 16u
+
+struct pons_c5_view_rec {
+   const struct tu_image_view *key;
+   const struct tu_image *image;
+   VkImage vk_image;
+   uint64_t base_addr, ubwc_addr, img_lo, img_hi;
+   uint32_t width, height, mip_levels;
+   uint32_t rb_mrt_buf_info, pitch, layer_size, sp_ps_mrt_reg, flag_buffer_pitch;
+   bool ubwc_enabled;
+};
+
+static struct {
+   std::mutex mtx;
+   std::vector<pons_c5_view_rec> views;
+   uint64_t next_seq;
+   uint64_t watch_seq, watch_lo, watch_hi;
+   uint64_t skipped, restored, kept, matched_safe;
+} s_c5;
+
+void
+pons_c5_iview_add(const struct tu_image_view *iv)
+{
+   if (!iv || !iv->image || !iv->view.base_addr)
+      return;
+   if (iv->vk.format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+       iv->vk.view_type != VK_IMAGE_VIEW_TYPE_2D ||
+       iv->vk.base_mip_level != 0 || iv->vk.level_count != 1 ||
+       iv->vk.base_array_layer != 0 || iv->vk.layer_count != 1)
+      return;
+   if (iv->image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       !(iv->image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+      return;
+   /* Require identity RGBA swizzle on the view. */
+   const VkComponentMapping &sw = iv->vk.swizzle;
+   if ((sw.r != VK_COMPONENT_SWIZZLE_IDENTITY && sw.r != VK_COMPONENT_SWIZZLE_R) ||
+       (sw.g != VK_COMPONENT_SWIZZLE_IDENTITY && sw.g != VK_COMPONENT_SWIZZLE_G) ||
+       (sw.b != VK_COMPONENT_SWIZZLE_IDENTITY && sw.b != VK_COMPONENT_SWIZZLE_B) ||
+       (sw.a != VK_COMPONENT_SWIZZLE_IDENTITY && sw.a != VK_COMPONENT_SWIZZLE_A))
+      return;
+   pons_c5_view_rec rec = {};
+   rec.key = iv;
+   rec.image = iv->image;
+   rec.vk_image = tu_image_to_handle(iv->image);
+   rec.base_addr = tu_layer_address(&iv->view, 0);
+   rec.ubwc_addr = tu_layer_flag_address(&iv->view, 0);
+   rec.img_lo = iv->image->iova;
+   rec.img_hi = iv->image->iova + iv->image->total_size;
+   rec.width = iv->view.width;
+   rec.height = iv->view.height;
+   rec.mip_levels = iv->image->vk.mip_levels;
+   rec.rb_mrt_buf_info = iv->view.RB_MRT_BUF_INFO;
+   rec.pitch = iv->view.pitch;
+   rec.layer_size = iv->view.layer_size;
+   rec.sp_ps_mrt_reg = iv->view.SP_PS_MRT_REG;
+   rec.flag_buffer_pitch = iv->view.FLAG_BUFFER_PITCH;
+   rec.ubwc_enabled = iv->view.ubwc_enabled;
+   std::lock_guard<std::mutex> g(s_c5.mtx);
+   s_c5.views.push_back(rec);
+}
+
+void
+pons_c5_iview_del(const struct tu_image_view *iv)
+{
+   if (!iv)
+      return;
+   std::lock_guard<std::mutex> g(s_c5.mtx);
+   for (size_t i = s_c5.views.size(); i > 0; i--) {
+      if (s_c5.views[i - 1].key == iv) {
+         s_c5.views[i - 1] = s_c5.views.back();
+         s_c5.views.pop_back();
+         break;
+      }
+   }
+}
+
+static bool
+pons_c5_iview_find(uint64_t base_addr, uint64_t ubwc_addr, uint32_t w, uint32_t h,
+                   struct pons_c5_view_rec *out)
+{
+   std::lock_guard<std::mutex> g(s_c5.mtx);
+   for (size_t i = s_c5.views.size(); i > 0; i--) {
+      const pons_c5_view_rec &r = s_c5.views[i - 1];
+      if (r.base_addr == base_addr && r.ubwc_addr == ubwc_addr &&
+          r.width == w && r.height == h && r.img_hi > r.img_lo) {
+         *out = r;
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+pons_c5_restore(struct tu_cmd_buffer *cmd, const char *why)
+{
+   if (!cmd->pons_c5.skip_on)
+      return;
+   cmd->pons_c5.skip_on = false;
+   for (unsigned k = 0; k < 9; k++) {
+      if (cmd->pons_c5.skip_mrt_ptrs[k])
+         *cmd->pons_c5.skip_mrt_ptrs[k] = cmd->pons_c5.skip_mrt_orig[k];
+   }
+   if (cmd->pons_c5.cs_val)
+      *cmd->pons_c5.cs_val = (1u << PONS_C5_PRED_CS);
+   uint64_t nr;
+   {
+      std::lock_guard<std::mutex> g(s_c5.mtx);
+      nr = ++s_c5.restored;
+      if (s_c5.watch_seq == cmd->pons_c5.skip_seq) {
+         s_c5.watch_lo = s_c5.watch_hi = 0;
+         __atomic_store_n(&s_c5.watch_seq, 0ull, __ATOMIC_RELEASE);
+      }
+   }
+   fprintf(stderr, "[TU_FUSE_SSR_COPY] ssr#%llu RESTORED (original RP->CS runs: %s; "
+           "restored=%llu)\n", (unsigned long long) cmd->pons_c5.skip_seq,
+           why ? why : "?", (unsigned long long) nr);
+}
+
+static void
+pons_c5_seal(struct tu_cmd_buffer *cmd, const char *at)
+{
+   if (!cmd->pons_c5.skip_on)
+      return;
+   cmd->pons_c5.skip_on = false;
+   uint64_t sk, rs, kp;
+   {
+      std::lock_guard<std::mutex> g(s_c5.mtx);
+      sk = ++s_c5.skipped;
+      rs = s_c5.restored;
+      kp = s_c5.kept;
+      if (s_c5.watch_seq == cmd->pons_c5.skip_seq) {
+         s_c5.watch_lo = s_c5.watch_hi = 0;
+         __atomic_store_n(&s_c5.watch_seq, 0ull, __ATOMIC_RELEASE);
+      }
+   }
+   if (pons_c5_log_on() || sk <= 4)
+      fprintf(stderr, "[TU_FUSE_SSR_COPY] ssr#%llu FUSED+SKIPPED (v2) at %s "
+              "(skipped=%llu restored=%llu kept=%llu)\n",
+              (unsigned long long) cmd->pons_c5.skip_seq, at ? at : "?",
+              (unsigned long long) sk, (unsigned long long) rs, (unsigned long long) kp);
+}
+
+static void
+pons_c5_disarm(struct tu_cmd_buffer *cmd, const char *why)
+{
+   if (!cmd->pons_c5.armed || cmd->pons_c5.decided)
+      return;
+   cmd->pons_c5.decided = true;
+   cmd->pons_c5.armed = false;
+   uint64_t kp;
+   {
+      std::lock_guard<std::mutex> g(s_c5.mtx);
+      kp = ++s_c5.kept;
+   }
+   if (pons_c5_log_on())
+      fprintf(stderr, "[TU_FUSE_SSR_COPY] ssr#%llu KEPT (disarmed before cs.0cdb6e2c: %s; "
+              "kept=%llu)\n", (unsigned long long) cmd->pons_c5.seq,
+              why ? why : "?", (unsigned long long) kp);
+}
+
+static void
+pons_c5_on_begin_rendering(struct tu_cmd_buffer *cmd, const VkRenderingInfo *ri)
+{
+   if (cmd->pons_c5.in_g2)
+      return;
+   if (cmd->pons_c5.armed && !cmd->pons_c5.decided)
+      pons_c5_disarm(cmd, "new render pass before cs.0cdb6e2c");
+
+   /* While a skipped copy's att0 is watched, check this RP's attachments. */
+   if (cmd->pons_c5.skip_on) {
+      bool hit = false;
+      auto ov = [&](VkImageView h) -> bool {
+         if (!h)
+            return false;
+         VK_FROM_HANDLE(tu_image_view, iv, h);
+         return iv && iv->image &&
+                iv->image->iova < cmd->pons_c5.skip_hi &&
+                cmd->pons_c5.skip_lo < iv->image->iova + iv->image->total_size;
+      };
+      for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+         if (ov(ri->pColorAttachments[i].imageView) ||
+             ov(ri->pColorAttachments[i].resolveImageView))
+            hit = true;
+      }
+      if (ri->pDepthAttachment &&
+          (ov(ri->pDepthAttachment->imageView) || ov(ri->pDepthAttachment->resolveImageView)))
+         hit = true;
+      if (ri->pStencilAttachment &&
+          (ov(ri->pStencilAttachment->imageView) || ov(ri->pStencilAttachment->resolveImageView)))
+         hit = true;
+      if (hit) {
+         bool full_over = (ri->colorAttachmentCount == 1 &&
+                           !(ri->pDepthAttachment && ri->pDepthAttachment->imageView) &&
+                           !(ri->pStencilAttachment && ri->pStencilAttachment->imageView) &&
+                           ri->pColorAttachments[0].resolveMode == VK_RESOLVE_MODE_NONE &&
+                           (ri->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+                            ri->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR));
+         if (full_over)
+            pons_c5_seal(cmd, "att0 overwrite");
+         else
+            pons_c5_restore(cmd, "a later render pass reads att0 as an attachment");
+      }
+   }
+
+   /* Reset per-RP candidate state */
+   cmd->pons_c5.cur_cand = false;
+   cmd->pons_c5.cur_matched = false;
+   cmd->pons_c5.mrt_captured = false;
+   cmd->pons_c5.rp_sec = NULL;
+   cmd->pons_c5.rp_src_va = 0;
+
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       !cmd->device->physical_device->info->props.has_pred_bit ||
+       cmd->device->physical_device->info->chip < 7)
+      return;
+   if (!(ri->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
+       (ri->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+      return;
+   if (ri->colorAttachmentCount != 1 || ri->layerCount != 1 || ri->viewMask)
+      return;
+   if ((ri->pDepthAttachment && ri->pDepthAttachment->imageView) ||
+       (ri->pStencilAttachment && ri->pStencilAttachment->imageView))
+      return;
+   const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[0];
+   if (!a->imageView || a->resolveMode != VK_RESOLVE_MODE_NONE ||
+       a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+       a->storeOp != VK_ATTACHMENT_STORE_OP_STORE)
+      return;
+   VK_FROM_HANDLE(tu_image_view, iv, a->imageView);
+   if (!iv || !iv->image ||
+       iv->vk.format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+       iv->image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       iv->vk.base_mip_level != 0 || iv->vk.level_count != 1 ||
+       iv->vk.base_array_layer != 0 || iv->vk.layer_count != 1)
+      return;
+   if (ri->renderArea.offset.x != 0 || ri->renderArea.offset.y != 0 ||
+       ri->renderArea.extent.width != iv->view.width ||
+       ri->renderArea.extent.height != iv->view.height ||
+       !iv->view.width || !iv->view.height)
+      return;
+   cmd->pons_c5.cur_cand = true;
+   cmd->pons_c5.cur_w = iv->view.width;
+   cmd->pons_c5.cur_h = iv->view.height;
+   cmd->pons_c5.cur_va = tu_layer_address(&iv->view, 0);
+   cmd->pons_c5.cur_ubwc = tu_layer_flag_address(&iv->view, 0);
+   cmd->pons_c5.cur_lo = iv->image->iova;
+   cmd->pons_c5.cur_hi = iv->image->iova + iv->image->total_size;
+   cmd->pons_c5.cur_ubwc_en = iv->view.ubwc_enabled;
+}
+
+static void
+pons_c5_on_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec, uint32_t count)
+{
+   if (cmd->pons_c5.in_g2)
+      return;
+   if (cmd->pons_c5.skip_on) {
+      const char *why = NULL;
+      const struct pons_touch_hit *h = NULL;
+      if (sec->pons_c5.sk_hits) {
+         why = "a secondary reads the skipped att0";
+         h = &sec->pons_c5.sk_hit;
+      } else if (sec->pons_c5.sk_mixed) {
+         why = "a secondary was recorded across an att0 watch change";
+      } else if (sec->pons_c5.sk_unscanned) {
+         why = "a secondary had draws not scanned for the skipped att0";
+      } else if (sec->state.rp.drawcall_count && sec->pons_c5.sk_seq != cmd->pons_c5.skip_seq) {
+         why = "a secondary was recorded before att0 skip was armed";
+      }
+      if (why) {
+         static __thread char s_w[320];
+         pons_touch_hit_str(s_w, sizeof(s_w), why, sec, h);
+         pons_c5_restore(cmd, s_w);
+      }
+   }
+
+   if (!cmd->pons_c5.cur_cand)
+      return;
+   if (count == 1 && sec->pons_c5.has_draw && sec->state.rp.drawcall_count == 1 &&
+       sec->pons_c5.draw_w == cmd->pons_c5.cur_w &&
+       sec->pons_c5.draw_h == cmd->pons_c5.cur_h &&
+       cmd->pons_c5.mrt_captured &&
+       (!cmd->lpac_active || cmd->lpac_sealed)) {
+      cmd->pons_c5.rp_sec = sec;
+      cmd->pons_c5.rp_src_va = sec->pons_c5.src_va;
+      cmd->pons_c5.cur_matched = true;
+   } else {
+      cmd->pons_c5.cur_matched = false;
+   }
+}
+
+static void
+pons_c5_on_render(struct tu_cmd_buffer *cmd, bool is_sysmem)
+{
+   const bool matched = cmd->pons_c5.cur_matched;
+   cmd->pons_c5.cur_cand = false;
+   cmd->pons_c5.cur_matched = false;
+   if (!matched || cmd->pons_c5.in_g2)
+      return;
+   if (!is_sysmem) {
+      if (pons_c5_log_on())
+         fprintf(stderr, "[TU_FUSE_SSR_COPY] RP fs.035d5a95 NOT ARMED: chose GMEM\n");
+      return;
+   }
+   uint64_t seq;
+   {
+      std::lock_guard<std::mutex> g(s_c5.mtx);
+      seq = ++s_c5.next_seq;
+   }
+   cmd->pons_c5.armed = true;
+   cmd->pons_c5.decided = false;
+   cmd->pons_c5.seq = seq;
+   cmd->pons_c5.arm_w = cmd->pons_c5.cur_w;
+   cmd->pons_c5.arm_h = cmd->pons_c5.cur_h;
+   cmd->pons_c5.arm_va = cmd->pons_c5.cur_va;
+   cmd->pons_c5.arm_ubwc = cmd->pons_c5.cur_ubwc;
+   cmd->pons_c5.arm_lo = cmd->pons_c5.cur_lo;
+   cmd->pons_c5.arm_hi = cmd->pons_c5.cur_hi;
+   cmd->pons_c5.arm_ubwc_en = cmd->pons_c5.cur_ubwc_en;
+   if (pons_c5_log_on())
+      fprintf(stderr, "[TU_FUSE_SSR_COPY] ssr#%llu armed (RP fs.035d5a95 SYS, att0=0x%llx "
+              "va=0x%llx %ux%u ubwc=%d)\n", (unsigned long long) seq,
+              (unsigned long long) cmd->pons_c5.arm_lo,
+              (unsigned long long) cmd->pons_c5.arm_va,
+              cmd->pons_c5.arm_w, cmd->pons_c5.arm_h, (int) cmd->pons_c5.arm_ubwc_en);
+}
+
+template <chip CHIP>
+static void
+pons_c5_scan_draw(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->pons_c5.in_g2)
+      return;
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      if (!cmd->pons_c5.skip_on)
+         return;
+      struct pons_touch_hit h = {};
+      if (pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                     cmd->pons_c5.skip_lo, cmd->pons_c5.skip_hi,
+                                     0, NULL, &h)) {
+         pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+         static __thread char s_w[320];
+         pons_touch_hit_str(s_w, sizeof(s_w), "a draw in the primary reads the skipped att0",
+                            NULL, &h);
+         pons_c5_restore(cmd, s_w);
+      }
+      return;
+   }
+   uint64_t seq = __atomic_load_n(&s_c5.watch_seq, __ATOMIC_ACQUIRE);
+   uint64_t lo = 0, hi = 0;
+   if (!seq) {
+      if (cmd->pons_c5.sk_seq)
+         cmd->pons_c5.sk_mixed = true;
+      cmd->pons_c5.sk_unscanned++;
+      return;
+   }
+   {
+      std::lock_guard<std::mutex> g(s_c5.mtx);
+      seq = s_c5.watch_seq;
+      lo = s_c5.watch_lo;
+      hi = s_c5.watch_hi;
+   }
+   if (!seq) {
+      if (cmd->pons_c5.sk_seq)
+         cmd->pons_c5.sk_mixed = true;
+      cmd->pons_c5.sk_unscanned++;
+      return;
+   }
+   if (cmd->pons_c5.sk_seq && cmd->pons_c5.sk_seq != seq)
+      cmd->pons_c5.sk_mixed = true;
+   cmd->pons_c5.sk_seq = seq;
+   struct pons_touch_hit h = {};
+   if (pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lo, hi, 0, NULL, &h)) {
+      if (!cmd->pons_c5.sk_hits) {
+         pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+         cmd->pons_c5.sk_hit = h;
+      }
+      cmd->pons_c5.sk_hits++;
+   }
+}
+
+void
+pons_c5_on_op(struct tu_cmd_buffer *cmd, const char *t)
+{
+   if (cmd->pons_c5.in_g2 || !t)
+      return;
+   if (cmd->pons_c5.armed && !cmd->pons_c5.decided) {
+      /* Between RP fs.035d5a95 and CS cs.0cdb6e2c allow ONLY barriers/queries/events. */
+      if (t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' || !strcmp(t, "TS") ||
+          !strcmp(t, "tu_CmdBeginQueryIndexedEXT") || !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+          !strcmp(t, "tu_CmdResetQueryPool") || !strcmp(t, "tu_CmdSetEvent2") ||
+          !strcmp(t, "tu_CmdResetEvent2") || !strcmp(t, "tu_CmdWaitEvents2") ||
+          !strcmp(t, "tu_CmdWriteBufferMarker2AMD"))
+         return;
+      static __thread char s_d[96];
+      snprintf(s_d, sizeof(s_d), "intervening op %s", t);
+      pons_c5_disarm(cmd, s_d);
+      return;
+   }
+   if (!cmd->pons_c5.skip_on)
+      return;
+   if (!strcmp(t, "RP")) {
+      const struct tu_render_pass *pass = cmd->state.pass;
+      for (uint32_t a = 0; pass && cmd->state.attachments && a < pass->attachment_count; a++) {
+         const struct tu_image_view *iv = cmd->state.attachments[a];
+         if (iv && iv->image &&
+             iv->image->iova < cmd->pons_c5.skip_hi &&
+             cmd->pons_c5.skip_lo < iv->image->iova + iv->image->total_size) {
+            pons_c5_restore(cmd, "a render pass uses the skipped att0 as an attachment");
+            return;
+         }
+      }
+      return;
+   }
+   if (t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' || !strcmp(t, "TS") ||
+       !strcmp(t, "c") || !strcmp(t, "C") || !strcmp(t, "tu_CmdExecuteCommands") ||
+       !strcmp(t, "tu_CmdBeginQueryIndexedEXT") || !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+       !strcmp(t, "tu_CmdResetQueryPool") || !strcmp(t, "tu_CmdCopyQueryPoolResults") ||
+       !strcmp(t, "tu_CmdSetEvent2") || !strcmp(t, "tu_CmdResetEvent2") ||
+       !strcmp(t, "tu_CmdWaitEvents2") || !strcmp(t, "tu_CmdWriteBufferMarker2AMD") ||
+       !strcmp(t, "tu_CmdCopyBuffer2") || !strcmp(t, "tu_CmdUpdateBuffer") ||
+       !strcmp(t, "tu_cmd_fill_buffer") || !strcmp(t, "tu_CmdFillBuffer") ||
+       !strcmp(t, "tu_CmdBeginConditionalRenderingEXT"))
+      return;
+   if (!strcmp(t, "tu_CmdBlitImage2") || !strcmp(t, "tu_CmdCopyBufferToImage2") ||
+       !strcmp(t, "tu_CmdCopyImageToBuffer2") || !strcmp(t, "tu_CmdCopyImage2") ||
+       !strcmp(t, "tu_CmdResolveImage2") || !strcmp(t, "tu_CmdClearColorImage") ||
+       !strcmp(t, "tu_CmdClearDepthStencilImage"))
+      return;
+   if (!strcmp(t, "d") || !strcmp(t, "D") || !strcmp(t, "di")) {
+      struct pons_touch_hit h = {};
+      if (TU_CALLX(cmd->device, pons_fuse_sets_touch)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                       cmd->pons_c5.skip_lo,
+                                                       cmd->pons_c5.skip_hi, 0, NULL, &h)) {
+         pons_c2h_hit_ctx(cmd, MESA_SHADER_COMPUTE, &h);
+         static __thread char s_w[320];
+         pons_touch_hit_str(s_w, sizeof(s_w), "a dispatch reads the skipped att0", NULL, &h);
+         pons_c5_restore(cmd, s_w);
+      }
+      return;
+   }
+   static __thread char s_m[128];
+   snprintf(s_m, sizeof(s_m), "unmodelled op after skipped SSR copy (%s)", t);
+   pons_c5_restore(cmd, s_m);
+}
+
+void
+pons_c5_on_xfer(struct tu_cmd_buffer *cmd, const char *op,
+                const struct tu_image *src, const struct tu_image *dst)
+{
+   (void) dst;
+   if (cmd->pons_c5.in_g2)
+      return;
+   if (cmd->pons_c5.armed && !cmd->pons_c5.decided)
+      pons_c5_disarm(cmd, op ? op : "transfer");
+   if (!cmd->pons_c5.skip_on || !src)
+      return;
+   if (src->iova < cmd->pons_c5.skip_hi &&
+       cmd->pons_c5.skip_lo < src->iova + src->total_size) {
+      static __thread char s_m[96];
+      snprintf(s_m, sizeof(s_m), "a transfer (%s) reads the skipped att0", op ? op : "?");
+      pons_c5_restore(cmd, s_m);
+   }
+}
+
+static void
+pons_c5_on_end_cmdbuf(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->pons_c5.armed && !cmd->pons_c5.decided)
+      pons_c5_disarm(cmd, "end of command buffer");
+   if (cmd->pons_c5.skip_on)
+      pons_c5_seal(cmd, "end of command buffer");
+}
+/* ==== end PONS v131 C5 (core & watch) ==================================== */
+
+/* ==== PONS v133 SSR-Blur (TU_FUSE_SSR_BLUR, common & watch) ===============
+ * Primary CS->CS fusion of 0675_cs (H-box) + 0676_cs (V-box) across all 5 mips:
+ *  - Producer 0675_cs runs under host-patchable CP_REG_TEST bit PONS_SB_PRED_H (17u),
+ *    disjoint from Turnip (0..9), v131_cs (11..12), C2b (13..15), v131_ssrcopy (16),
+ *    C4 (18..21), C2 (22..25), C1 (26..28).
+ *  - Mode 2 maintains up to 8 independent skip watches so all 5 pyramid mips stay
+ *    independently guarded against any later reader in the same primary cmdbuf. */
+#define PONS_SB_PRED_H 17u
+#define PONS_SB_MAX_SKIPS 8u
+
+static struct {
+   std::mutex mtx;
+   uint64_t next_seq;
+   uint64_t fused, materialised, restored;
+   uint64_t watch_seq[PONS_SB_MAX_SKIPS];
+   uint64_t watch_lo[PONS_SB_MAX_SKIPS];
+   uint64_t watch_hi[PONS_SB_MAX_SKIPS];
+} s_sba;
+
+static void
+pons_sb_refresh_flags(struct tu_cmd_buffer *cmd)
+{
+   cmd->pons_sb.any_armed = cmd->pons_sb.armed && !cmd->pons_sb.decided;
+   bool as = false;
+   for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++)
+      if (cmd->pons_sb.skips[k].on)
+         as = true;
+   cmd->pons_sb.any_skip = as;
+}
+
+static void
+pons_sb_decision(struct tu_cmd_buffer *cmd, bool fused, const char *why)
+{
+   uint64_t f, m;
+   {
+      std::lock_guard<std::mutex> g(s_sba.mtx);
+      if (fused) s_sba.fused++;
+      else       s_sba.materialised++;
+      f = s_sba.fused;
+      m = s_sba.materialised;
+   }
+   if (pons_sb_log_on() || (!fused && m <= 10) || (fused && f <= 10))
+      fprintf(stderr, "[TU_FUSE_SSR_BLUR] #%llu (%ux%u) %s%s%s (fused=%llu materialised=%llu)\n",
+              (unsigned long long) cmd->pons_sb.seq, cmd->pons_sb.W, cmd->pons_sb.H,
+              fused ? "FUSED" : "MATERIALISED",
+              why ? ": " : "", why ? why : "",
+              (unsigned long long) f, (unsigned long long) m);
+}
+
+static void
+pons_sb_unwatch(unsigned slot, uint64_t seq)
+{
+   std::lock_guard<std::mutex> g(s_sba.mtx);
+   if (slot < PONS_SB_MAX_SKIPS && s_sba.watch_seq[slot] == seq) {
+      s_sba.watch_seq[slot] = 0;
+      s_sba.watch_lo[slot] = 0;
+      s_sba.watch_hi[slot] = 0;
+   }
+}
+
+static void
+pons_sb_restore(struct tu_cmd_buffer *cmd, unsigned slot, const char *why)
+{
+   if (slot >= PONS_SB_MAX_SKIPS || !cmd->pons_sb.skips[slot].on)
+      return;
+   auto &sk = cmd->pons_sb.skips[slot];
+   sk.on = false;
+   *sk.val = sk.orig;
+   pons_sb_unwatch(slot, sk.seq);
+   pons_sb_refresh_flags(cmd);
+   uint64_t n;
+   {
+      std::lock_guard<std::mutex> g(s_sba.mtx);
+      n = ++s_sba.restored;
+   }
+   if (pons_sb_log_on() || n <= 10 || !(n & 1023))
+      fprintf(stderr, "[TU_FUSE_SSR_BLUR] #%llu RESTORED (%s; restored=%llu)\n",
+              (unsigned long long) sk.seq, why ? why : "?", (unsigned long long) n);
+}
+
+static bool
+pons_sb_tag_allowed_between(const char *t)
+{
+   if (!t)
+      return false;
+   return t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' ||
+          !strcmp(t, "TS") ||
+          !strcmp(t, "tu_CmdBeginQueryIndexedEXT") ||
+          !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+          !strcmp(t, "tu_CmdResetQueryPool") ||
+          !strcmp(t, "tu_CmdWriteTimestamp2") ||
+          !strcmp(t, "tu_CmdWriteBufferMarker2AMD");
+}
+
+static void
+pons_sb_check_rp(struct tu_cmd_buffer *cmd, const VkRenderingInfo *ri)
+{
+   if (!cmd->pons_sb.any_skip || !ri)
+      return;
+   for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+      auto &sk = cmd->pons_sb.skips[k];
+      if (!sk.on)
+         continue;
+      for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) {
+         VK_FROM_HANDLE(tu_image_view, iv, ri->pColorAttachments[i].imageView);
+         if (iv && iv->image &&
+             iv->image->iova <= sk.va && sk.va < iv->image->iova + iv->image->total_size) {
+            pons_sb_restore(cmd, k, "later dynamic render pass uses skipped 0675 UAV as color attachment");
+            break;
+         }
+      }
+      if (sk.on && ri->pDepthAttachment) {
+         VK_FROM_HANDLE(tu_image_view, iv, ri->pDepthAttachment->imageView);
+         if (iv && iv->image &&
+             iv->image->iova <= sk.va && sk.va < iv->image->iova + iv->image->total_size)
+            pons_sb_restore(cmd, k, "later dynamic render pass uses skipped 0675 UAV as depth attachment");
+      }
+   }
+}
+
+template <chip CHIP>
+static void
+pons_sb_scan_draw(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      if (!cmd->pons_sb.any_skip)
+         return;
+      for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+         auto &sk = cmd->pons_sb.skips[k];
+         if (!sk.on)
+            continue;
+         struct pons_touch_hit h = {};
+         if (pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        sk.lo, sk.hi, 0, NULL, &h)) {
+            pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+            pons_sb_restore(cmd, k, pons_c2h_why(cmd, "primary draw reads skipped 0675 UAV", NULL, &h));
+         }
+      }
+      return;
+   }
+   uint64_t seq[PONS_SB_MAX_SKIPS], lo[PONS_SB_MAX_SKIPS], hi[PONS_SB_MAX_SKIPS];
+   {
+      std::lock_guard<std::mutex> g(s_sba.mtx);
+      for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+         seq[k] = s_sba.watch_seq[k];
+         lo[k] = s_sba.watch_lo[k];
+         hi[k] = s_sba.watch_hi[k];
+      }
+   }
+   for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+      if (!seq[k]) {
+         cmd->pons_sb.sk_unscanned[k]++;
+         continue;
+      }
+      if (cmd->pons_sb.sk_seq[k] && cmd->pons_sb.sk_seq[k] != seq[k])
+         cmd->pons_sb.sk_mixed[k] = true;
+      cmd->pons_sb.sk_seq[k] = seq[k];
+      struct pons_touch_hit h = {};
+      if (pons_fuse_sets_touch<CHIP>(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                     lo[k], hi[k], 0, NULL, &h)) {
+         if (!cmd->pons_sb.sk_hit[k].kind) {
+            pons_c2h_hit_ctx(cmd, MESA_SHADER_FRAGMENT, &h);
+            cmd->pons_sb.sk_hit[k] = h;
+         }
+         cmd->pons_sb.sk_hits[k]++;
+      }
+   }
+}
+
+static void
+pons_sb_on_exec(struct tu_cmd_buffer *cmd, struct tu_cmd_buffer *sec)
+{
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++)
+         cmd->pons_sb.sk_unscanned[k]++;
+      return;
+   }
+   if (!cmd->pons_sb.any_skip || cmd->pons_sb.in_g2)
+      return;
+   for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+      auto &sk = cmd->pons_sb.skips[k];
+      if (!sk.on)
+         continue;
+      const uint64_t n = sk.seq;
+      const char *why = NULL;
+      const struct pons_touch_hit *h = NULL;
+      if (!(sec->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) {
+         why = "non-render-pass secondary executed after skipped 0675";
+      } else if (sec->pons_sb.sk_hits[k] && sec->pons_sb.sk_seq[k] == n &&
+                 !sec->pons_sb.sk_mixed[k]) {
+         why = "draw in later secondary reads skipped 0675 UAV";
+         h = &sec->pons_sb.sk_hit[k];
+      } else if (sec->pons_sb.sk_unscanned[k] || sec->pons_sb.sk_mixed[k] ||
+                 (sec->state.rp.drawcall_count && sec->pons_sb.sk_seq[k] != n)) {
+         why = "later secondary with draws not scanned against skipped 0675 UAV";
+      }
+      if (why)
+         pons_sb_restore(cmd, k, h ? pons_c2h_why(cmd, why, sec, h) : why);
+   }
+}
+
+void
+pons_sb_on_op(struct tu_cmd_buffer *cmd, const char *t)
+{
+   if (!t || cmd->pons_sb.in_fused || cmd->pons_sb.in_g2)
+      return;
+   if (cmd->pons_sb.armed && !cmd->pons_sb.decided) {
+      cmd->pons_sb.btw[cmd->pons_sb.nbtw & 7] = t;
+      cmd->pons_sb.nbtw++;
+      if (!pons_sb_tag_allowed_between(t) || cmd->pons_sb.nbtw > 8) {
+         static __thread char s_op[96];
+         snprintf(s_op, sizeof(s_op), "intervening op %s (n=%u)", t, cmd->pons_sb.nbtw);
+         cmd->pons_sb.decided = true;
+         cmd->pons_sb.armed = false;
+         pons_sb_decision(cmd, false, s_op);
+         pons_sb_refresh_flags(cmd);
+      }
+   }
+   if (!cmd->pons_sb.any_skip)
+      return;
+   if (!strcmp(t, "RP")) {
+      const struct tu_render_pass *pass = cmd->state.pass;
+      for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+         auto &sk = cmd->pons_sb.skips[k];
+         if (!sk.on)
+            continue;
+         for (uint32_t a = 0; pass && cmd->state.attachments && a < pass->attachment_count; a++) {
+            const struct tu_image_view *iv = cmd->state.attachments[a];
+            if (iv && iv->image &&
+                iv->image->iova <= sk.va && sk.va < iv->image->iova + iv->image->total_size) {
+               pons_sb_restore(cmd, k, "render pass uses skipped 0675 UAV as attachment");
+               break;
+            }
+         }
+      }
+      return;
+   }
+   if (t[0] == 'B' || t[0] == 'L' || t[0] == 'Q' || !strcmp(t, "TS") ||
+       !strcmp(t, "c") || !strcmp(t, "C") || !strcmp(t, "tu_CmdExecuteCommands") ||
+       !strcmp(t, "tu_CmdBeginQueryIndexedEXT") || !strcmp(t, "tu_CmdEndQueryIndexedEXT") ||
+       !strcmp(t, "tu_CmdResetQueryPool") || !strcmp(t, "tu_CmdCopyQueryPoolResults") ||
+       !strcmp(t, "tu_CmdSetEvent2") || !strcmp(t, "tu_CmdResetEvent2") ||
+       !strcmp(t, "tu_CmdWaitEvents2") || !strcmp(t, "tu_CmdWriteBufferMarker2AMD") ||
+       !strcmp(t, "tu_CmdCopyBuffer2") || !strcmp(t, "tu_CmdUpdateBuffer") ||
+       !strcmp(t, "tu_cmd_fill_buffer") || !strcmp(t, "tu_CmdFillBuffer") ||
+       !strcmp(t, "tu_CmdBeginConditionalRenderingEXT") ||
+       !strcmp(t, "tu_CmdBlitImage2") || !strcmp(t, "tu_CmdCopyBufferToImage2") ||
+       !strcmp(t, "tu_CmdCopyImageToBuffer2") || !strcmp(t, "tu_CmdCopyImage2") ||
+       !strcmp(t, "tu_CmdResolveImage2") || !strcmp(t, "tu_CmdClearColorImage") ||
+       !strcmp(t, "tu_CmdClearDepthStencilImage"))
+      return;
+   if (!strcmp(t, "d") || !strcmp(t, "D") || !strcmp(t, "di")) {
+      for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+         auto &sk = cmd->pons_sb.skips[k];
+         if (!sk.on)
+            continue;
+         struct pons_touch_hit h = {};
+         if (TU_CALLX(cmd->device, pons_fuse_sets_touch)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                                         sk.lo, sk.hi, 0, NULL, &h)) {
+            pons_c2h_hit_ctx(cmd, MESA_SHADER_COMPUTE, &h);
+            pons_sb_restore(cmd, k, pons_c2h_why(cmd, "later dispatch reads skipped 0675 UAV", NULL, &h));
+         }
+      }
+      return;
+   }
+   static __thread char s_unk[96];
+   snprintf(s_unk, sizeof(s_unk), "unmodelled command %s after skipped 0675", t);
+   for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++)
+      if (cmd->pons_sb.skips[k].on)
+         pons_sb_restore(cmd, k, s_unk);
+}
+
+void
+pons_sb_on_xfer(struct tu_cmd_buffer *cmd, const char *op,
+                const struct tu_image *src, const struct tu_image *dst)
+{
+   (void) dst;
+   if (!cmd->pons_sb.any_skip || !src)
+      return;
+   for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+      auto &sk = cmd->pons_sb.skips[k];
+      if (!sk.on)
+         continue;
+      if (src->iova <= sk.va && sk.va < src->iova + src->total_size) {
+         static __thread char s_xf[96];
+         snprintf(s_xf, sizeof(s_xf), "transfer %s reads skipped 0675 UAV", op ? op : "?");
+         pons_sb_restore(cmd, k, s_xf);
+      }
+   }
+}
+
+static void
+pons_sb_on_end_cmdbuf(struct tu_cmd_buffer *cmd)
+{
+   if (cmd->pons_sb.armed && !cmd->pons_sb.decided) {
+      cmd->pons_sb.decided = true;
+      pons_sb_decision(cmd, false, cmd->pons_sb.why ? cmd->pons_sb.why
+                                                    : "no 0676_cs before vkEndCommandBuffer");
+   }
+   cmd->pons_sb.armed = false;
+   for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+      if (cmd->pons_sb.skips[k].on) {
+         pons_sb_unwatch(k, cmd->pons_sb.skips[k].seq);
+         cmd->pons_sb.skips[k].on = false;
+      }
+   }
+   cmd->pons_sb.any_armed = false;
+   cmd->pons_sb.any_skip = false;
+}
+/* ==== end PONS v133 SSR-Blur (common & watch) ============================= */
+
 template <chip CHIP>
 VKAPI_ATTR VkResult VKAPI_CALL
 tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
@@ -9377,6 +10617,12 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
       pons_c2_on_end_cmdbuf(cmd_buffer);   /* PONS v127 C2; PONS v129 C2h: + skip slot */
    if (__builtin_expect(cmd_buffer->pons_c4.armed, 0))   /* PONS v128 C4 */
       pons_c4_on_end_cmdbuf(cmd_buffer);
+   if (__builtin_expect(cmd_buffer->pons_c5.armed || cmd_buffer->pons_c5.skip_on, 0))   /* PONS v131 C5 */
+      pons_c5_on_end_cmdbuf(cmd_buffer);
+   if (__builtin_expect(cmd_buffer->pons_csf.any_armed || cmd_buffer->pons_csf.any_skip, 0)) /* PONS v131 CS */
+      pons_csf_on_end_cmdbuf(cmd_buffer);
+   if (__builtin_expect(cmd_buffer->pons_sb.any_armed || cmd_buffer->pons_sb.any_skip, 0))   /* PONS v133 SSR-Blur */
+      pons_sb_on_end_cmdbuf(cmd_buffer);
 
    /* We currently flush CCU at the end of the command buffer, like
     * what the blob does. There's implicit synchronization around every
@@ -9431,7 +10677,7 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
    }
 
    if (!cmd_buffer->lpac_sealed)
-      tu_lpac_seal(cmd_buffer);
+      tu_lpac_seal_why(cmd_buffer, "cmd_end");
 
    if (TU_DEBUG_START(CHECK_CMD_BUFFER_STATUS))
       tu_cmd_buffer_status_gpu_write(cmd_buffer, TU_CMD_BUFFER_STATUS_IDLE);
@@ -10424,7 +11670,8 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                       const VkCommandBuffer *pCmdBuffers)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "ExecuteCommands"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_buf_write = true;
    VkResult result;
 
    assert(commandBufferCount > 0);
@@ -10444,9 +11691,15 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
          pons_c4_on_exec(cmd, secondary, commandBufferCount);
       if (__builtin_expect(pons_c2_mode() == 2, 0))   /* PONS v129 C2h */
          pons_c2h_on_exec(cmd, secondary);
+      if (__builtin_expect(pons_csf_any_skip_mode(), 0)) /* PONS v131 CS */
+         pons_csf_on_exec(cmd, secondary);
       if (__builtin_expect(cmd->pons_c2b.armed && !cmd->pons_c2b.decided &&
                            cmd->pons_c2b.ended, 0))   /* PONS v130 C2b */
          pons_c2b_on_window_exec(cmd, secondary);
+      if (__builtin_expect(pons_c5_mode() != 0, 0))   /* PONS v131 C5 */
+         pons_c5_on_exec(cmd, secondary, commandBufferCount);
+      if (__builtin_expect(pons_sb_mode() == 2, 0))   /* PONS v133 SSR-Blur */
+         pons_sb_on_exec(cmd, secondary);
 
 #ifdef HAVE_PERFETTO
       /* Propagate viewport/scissor state so that we can emit the correct
@@ -11302,6 +12555,12 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
       pons_c2_on_begin_rendering(cmd, pRenderingInfo);
    if (__builtin_expect(pons_c4_mode() != 0, 0))   /* PONS v128 C4 */
       pons_c4_on_begin_rendering(cmd, pRenderingInfo);
+   if (__builtin_expect(pons_c5_mode() != 0, 0))   /* PONS v131 C5 */
+      pons_c5_on_begin_rendering(cmd, pRenderingInfo);
+   if (__builtin_expect(cmd->pons_csf.any_skip, 0)) /* PONS v131 CS */
+      pons_csf_check_rp(cmd, pRenderingInfo);
+   if (__builtin_expect(pons_sb_mode() == 2 && cmd->pons_sb.any_skip, 0))   /* PONS v133 SSR-Blur */
+      pons_sb_check_rp(cmd, pRenderingInfo);
 
    tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
    tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
@@ -12708,6 +13967,12 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
       pons_c4_scan_draw<CHIP>(cmd);
    if (__builtin_expect(pons_c2_mode() == 2, 0))   /* PONS v129 C2h */
       pons_c2h_scan_draw<CHIP>(cmd);
+   if (__builtin_expect(pons_c5_mode() == 2, 0))   /* PONS v131 C5 */
+      pons_c5_scan_draw<CHIP>(cmd);
+   if (__builtin_expect(pons_csf_any_skip_mode(), 0)) /* PONS v131 CS */
+      pons_csf_scan_draw<CHIP>(cmd);
+   if (__builtin_expect(pons_sb_mode() == 2, 0))   /* PONS v133 SSR-Blur */
+      pons_sb_scan_draw<CHIP>(cmd);
    if (__builtin_expect(pons_c2b_mode() != 0, 0) &&
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)   /* PONS v130 C2b */
       pons_c2b_note_draw(cmd);
@@ -14781,6 +16046,91 @@ pons_c4_try_draw(struct tu_cmd_buffer *cmd, uint32_t vertexCount,
 }
 /* ==== end PONS v128 C4 (draw) ============================================= */
 
+/* ==== PONS v131 C5: secondary draw check for fs.035d5a95cdab ============= */
+template <chip CHIP>
+static void
+pons_c5_note_draw(struct tu_cmd_buffer *cmd)
+{
+   const struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
+   if (!fs || fs->pons_c5_kind != 1)
+      return;
+   const char *why = NULL;
+   uint32_t w = 0, h = 0;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ||
+       cmd->state.rp.drawcall_count != 0)
+      why = "not the first draw of a render-pass secondary";
+   if (!why) {
+      const struct vk_render_pass_state *rp = &cmd->state.vk_rp;
+      const struct vk_dynamic_graphics_state *dy = &cmd->vk.dynamic_graphics_state;
+      if (rp->color_attachment_count != 1 ||
+          rp->color_attachment_formats[0] != VK_FORMAT_R16G16B16A16_SFLOAT ||
+          rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
+          rp->stencil_attachment_format != VK_FORMAT_UNDEFINED)
+         why = "RT layout is not 1 x R16G16B16A16_SFLOAT";
+      else if (dy->vp.viewport_count < 1 || dy->vp.scissor_count < 1)
+         why = "no viewport/scissor";
+      else {
+         const VkViewport &v = dy->vp.viewports[0];
+         const float fw = v.width;
+         const float fh = v.height < 0.0f ? -v.height : v.height;
+         if (!(fw >= 1.0f && fh >= 1.0f && fw <= 16384.0f && fh <= 16384.0f) ||
+             fw != (float) (uint32_t) fw || fh != (float) (uint32_t) fh)
+            why = "viewport size";
+         else if (v.x != 0.0f || v.width != fw ||
+                  !((v.y == 0.0f && v.height == fh) || (v.y == fh && v.height == -fh)))
+            why = "viewport is not full-screen";
+         else {
+            const VkRect2D &sc = dy->vp.scissors[0];
+            if (sc.offset.x || sc.offset.y || sc.extent.width < (uint32_t) fw ||
+                sc.extent.height < (uint32_t) fh)
+               why = "scissor is not full-screen";
+            else if (dy->ms.rasterization_samples > VK_SAMPLE_COUNT_1_BIT)
+               why = "MSAA";
+            else {
+               w = (uint32_t) fw;
+               h = (uint32_t) fh;
+            }
+         }
+      }
+   }
+   if (!why) {
+      struct pons_fuse_blend b = {};
+      why = pons_fuse_get_blend(cmd, &b);
+      if (!why && !(b.attachment_count >= 1 && !b.logic_op_enable &&
+                    (b.color_write_enables & 1u) && !b.blend_enable0 &&
+                    (b.write_mask0 & 0xfu) == 0xfu && !b.alpha_to_coverage))
+         why = "blend / write mask is not plain RGBA (0xf)";
+   }
+   if (why) {
+      if (pons_c5_log_on())
+         fprintf(stderr, "[TU_FUSE_SSR_COPY] RP draw fs.035d5a95 skipped (%s)\n", why);
+      return;
+   }
+   uint64_t src_va = 0;
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_GRAPHICS];
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   for (unsigned s = 0; s < ds->max_sets_bound && s < MAX_SETS && !src_va; s++) {
+      const struct tu_descriptor_set *set = ds->sets[s];
+      if (!set || !set->layout || !set->mapped_ptr)
+         continue;
+      const struct tu_descriptor_set_layout *L = set->layout;
+      for (uint32_t b = 0; b < L->binding_count && !src_va; b++) {
+         const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+         if (B->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+             B->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+            continue;
+         if (B->offset + desc_bytes <= set->size)
+            src_va = tu_desc_get_addr<CHIP>(set->mapped_ptr + B->offset / 4);
+      }
+   }
+   cmd->pons_c5.has_draw = true;
+   cmd->pons_c5.draw_w = w;
+   cmd->pons_c5.draw_h = h;
+   cmd->pons_c5.src_va = src_va;
+}
+/* ==== end PONS v131 C5 (draw) ============================================ */
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDraw(VkCommandBuffer commandBuffer,
@@ -14804,6 +16154,8 @@ tu_CmdDraw(VkCommandBuffer commandBuffer,
        pons_c4_try_draw<CHIP>(cmd, vertexCount, instanceCount, firstVertex,
                               firstInstance))
       return;
+   if (__builtin_expect(pons_c5_mode() != 0, 0))     /* PONS v131 C5 */
+      pons_c5_note_draw<CHIP>(cmd);
 
    tu6_emit_vs_params(cmd, NULL, 0, firstVertex, firstInstance);
 
@@ -15881,6 +17233,150 @@ tu_cs_wge_cntl(const struct tu_device *dev, const struct ir3_shader_variant *v, 
                          .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = 4, .wgtileheight = tile_height);
 }
 
+/* PONS v135: LPAC v2 Stage 2 — provably sound buffer-only compute classifier.
+ * Once COPY_BUF2IMG has been bypassed onto GFX cmd->cs (lpac_saw_img_xfer), a
+ * compute dispatch may only route to lpac_cs if:
+ *  1) zero active descriptor sets use VK_EXT_descriptor_buffer (dbuf_mask[1]),
+ *  2) every active descriptor set is bound with a valid layout,
+ *  3) zero compute-stage bindings are image/AS/mutable descriptors (disjoint from
+ *     all COPY_BUF2IMG dstImages),
+ *  4) every writable buffer descriptor (SSBO/SSBOD/STB) is CPU-readable and
+ *     disjoint in GPU VA from all bypassed COPY_BUF2IMG srcBuffer ranges (zero WAR). */
+template <chip CHIP>
+static bool
+pons_lpac_dispatch_is_buf_only(struct tu_cmd_buffer *cmd,
+                               const struct tu_shader *shader,
+                               const char **out_why)
+{
+   if (!shader) {
+      *out_why = "no_shader";
+      return false;
+   }
+   if (cmd->lpac_b2i_src_overflow) {
+      *out_why = "b2i_src_overflow";
+      return false;
+   }
+   const uint32_t mask = shader->active_desc_sets;
+   if (mask >> MAX_SETS) {
+      *out_why = "set_mask_oob";
+      return false;
+   }
+   if (mask & cmd->pons_c2.dbuf_mask[1]) {
+      *out_why = "desc_buffer";
+      return false;
+   }
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   uint32_t dyn_base = 0;
+   for (uint32_t s = 0; s < MAX_SETS; s++) {
+      const struct tu_descriptor_set *set = ds->sets[s];
+      const struct tu_descriptor_set_layout *L = set ? set->layout : NULL;
+      uint32_t my_dyn = dyn_base;
+      if (L)
+         dyn_base += L->dynamic_offset_size;
+      if (!(mask & (1u << s)))
+         continue;
+      if (!set || !L) {
+         *out_why = "unbound_set";
+         return false;
+      }
+      const uint32_t set_bytes = (set == &ds->push_set) ? set->host_size : set->size;
+      for (uint32_t b = 0; b < L->binding_count; b++) {
+         const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+         if (!B->array_size)
+            continue;
+         if (!(B->shader_stages & VK_SHADER_STAGE_COMPUTE_BIT))
+            continue;
+         switch (B->type) {
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+            break;
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+            if (cmd->lpac_b2i_src_count == 0)
+               break;
+            if (B->array_size > 64) {
+               *out_why = "ssbo_arr_large";
+               return false;
+            }
+            const bool is_dyn = vk_descriptor_type_is_dynamic(B->type);
+            if (!is_dyn && !set->mapped_ptr) {
+               *out_why = "ssbo_unmapped";
+               return false;
+            }
+            for (uint32_t e = 0; e < B->array_size; e++) {
+               const uint32_t *cd;
+               if (is_dyn) {
+                  uint32_t off_dw = (my_dyn + B->dynamic_offset_offset) / 4 + e * (B->size / 4);
+                  if (off_dw + FDL6_TEX_CONST_DWORDS > ARRAY_SIZE(ds->dynamic_descriptors)) {
+                     *out_why = "dyn_oob";
+                     return false;
+                  }
+                  cd = ds->dynamic_descriptors + off_dw;
+               } else {
+                  uint32_t off_b = B->offset + e * B->size;
+                  if (off_b + FDL6_TEX_CONST_DWORDS * 4 > set_bytes) {
+                     *out_why = "desc_oob";
+                     return false;
+                  }
+                  cd = set->mapped_ptr + off_b / 4;
+               }
+               uint32_t *d = const_cast<uint32_t *>(cd);
+               uint64_t va = tu_desc_get_buffer_addr<CHIP>(d);
+               if (!va)
+                  continue;
+               enum a6xx_format fmt = tu_desc_get_format<CHIP>(d);
+               uint64_t bs = fmt == FMT6_32_UINT ? 4 : fmt == FMT6_16_UINT ? 2 : fmt == FMT6_8_UINT ? 1 : 16;
+               uint64_t elems;
+               if (CHIP >= A8XX) {
+                  elems = pkt_field_get(A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS, d[2]);
+               } else {
+                  elems = pkt_field_get(A6XX_TEX_MEMOBJ_1_WIDTH, d[1]) |
+                          ((uint64_t)pkt_field_get(A6XX_TEX_MEMOBJ_1_HEIGHT, d[1]) << 15);
+                  va += (uint64_t)pkt_field_get(A6XX_TEX_MEMOBJ_2_STARTOFFSETTEXELS, d[2]) * (bs <= 4 ? bs : 1);
+               }
+               uint64_t sz = elems * bs;
+               uint64_t end = sz ? (va + sz) : (va + 1);
+               if (end < va) {
+                  *out_why = "va_wrap";
+                  return false;
+               }
+               for (uint32_t r = 0; r < cmd->lpac_b2i_src_count; r++) {
+                  if (va < cmd->lpac_b2i_src_hi[r] && end > cmd->lpac_b2i_src_lo[r]) {
+                     *out_why = "war_b2i_src";
+                     return false;
+                  }
+               }
+            }
+            break;
+         }
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            *out_why = "cs_sampled_img";
+            return false;
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+            *out_why = "cs_storage_img";
+            return false;
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+            *out_why = "cs_combined_img";
+            return false;
+         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            *out_why = "cs_input_att";
+            return false;
+         case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+            *out_why = "cs_accel_struct";
+            return false;
+         default:
+            *out_why = "cs_unknown_desc";
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
 template <chip CHIP>
 static void
 tu_dispatch(struct tu_cmd_buffer *cmd,
@@ -15891,12 +17387,23 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
       return;
 
    struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   const char *lpac_reject_why = NULL;
    bool use_lpac = cmd->lpac_active && !cmd->lpac_sealed &&
-                   !info->indirect &&
+                   !info->indirect && (!pons_lpac_v2() || !info->unaligned) &&
                    shader && !shader->variant->info.uses_ray_intersection &&
                    !cmd->device->dbg_renderpass_stomp_cs;
-   if (!use_lpac && !cmd->lpac_sealed)
-      tu_lpac_seal(cmd);
+   if (use_lpac && cmd->lpac_saw_img_xfer) {
+      if (!pons_lpac_dispatch_is_buf_only<CHIP>(cmd, shader, &lpac_reject_why))
+         use_lpac = false;
+   }
+   if (!use_lpac && !cmd->lpac_sealed) {
+      const char *why = lpac_reject_why ? lpac_reject_why :
+                        (info->indirect ? "dispatch_indirect" :
+                         (info->unaligned ? "dispatch_unaligned" : "dispatch_ineligible"));
+      tu_lpac_seal_why(cmd, why);
+   }
+   if (!use_lpac)
+      cmd->lpac_has_gfx_compute = true;
    if (__builtin_expect(PONS_FUSE_WATCH(cmd), 0))
       pons_lpac_trace(cmd, use_lpac ? "D" : (info->indirect ? "di" : "d"));
 
@@ -15919,6 +17426,8 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
          cmd->state.cs_pipeline_dirty = false;
       }
       cmd->lpac_dispatches++;
+      if (cmd->lpac_saw_img_xfer)
+         cmd->lpac_cloth_dispatches++;
       cmd->lpac_total_wgs += (uint64_t)info->blocks[0] * info->blocks[1] * info->blocks[2];
    } else if ((pons_lpac_log_enabled() && cmd->lpac_seal_ra && (cmd->lpac_post_seal_disp++, cmd->lpac_post_seal_wgs += info->indirect ? 0ull : (uint64_t)info->blocks[0] * info->blocks[1] * info->blocks[2], false)) ||
               cmd->device->dbg_renderpass_stomp_cs || cmd->state.cs_pipeline_dirty) {
@@ -16281,6 +17790,8 @@ pons_c1_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info)
       return false;
    }
 
+   if (__builtin_expect(!cmd->lpac_sealed, 0))
+      tu_lpac_seal_why(cmd, "pons_c1");
    struct tu_cs *cs = &cmd->cs;
    /* barrier flushes before the CAS must happen whether or not it runs */
    tu_emit_cache_flush<CHIP>(cmd);
@@ -16323,6 +17834,1671 @@ pons_c1_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info)
 }
 /* ==== end PONS v122 C1 (dispatch) ========================================= */
 
+/* ==== PONS v131 CS: primary CS->CS dispatch & G2 byte-exact verification == */
+static bool
+pons_csf_hwfmt_to_vk(enum a6xx_format hw, VkFormat *vk_out, uint32_t *bpp_out)
+{
+   switch (hw) {
+   case FMT6_16_16_16_16_FLOAT: *vk_out = VK_FORMAT_R16G16B16A16_SFLOAT; *bpp_out = 8; return true;
+   case FMT6_8_8_8_8_UNORM:     *vk_out = VK_FORMAT_R8G8B8A8_UNORM;      *bpp_out = 4; return true;
+   case FMT6_11_11_10_FLOAT:    *vk_out = VK_FORMAT_B10G11R11_UFLOAT_PACK32; *bpp_out = 4; return true;
+   case FMT6_16_16_FLOAT:       *vk_out = VK_FORMAT_R16G16_SFLOAT;       *bpp_out = 4; return true;
+   case FMT6_32_FLOAT:          *vk_out = VK_FORMAT_R32_SFLOAT;          *bpp_out = 4; return true;
+   case FMT6_16_FLOAT:          *vk_out = VK_FORMAT_R16_SFLOAT;          *bpp_out = 2; return true;
+   case FMT6_8_8_UNORM:         *vk_out = VK_FORMAT_R8G8_UNORM;          *bpp_out = 2; return true;
+   case FMT6_8_UNORM:           *vk_out = VK_FORMAT_R8_UNORM;            *bpp_out = 1; return true;
+   default: return false;
+   }
+}
+
+static bool
+pons_csf_scratch_storage_image(struct tu_device *dev, uint32_t W, uint32_t H, VkFormat fmt,
+                               VkImage *img, VkDeviceMemory *mem, VkImageView *view,
+                               uint8_t **map, VkDeviceSize *off, VkDeviceSize *pitch)
+{
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkImageCreateInfo ci = {};
+   ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+   ci.imageType = VK_IMAGE_TYPE_2D;
+   ci.format = fmt;
+   ci.extent = { W, H, 1 };
+   ci.mipLevels = 1;
+   ci.arrayLayers = 1;
+   ci.samples = VK_SAMPLE_COUNT_1_BIT;
+   ci.tiling = VK_IMAGE_TILING_LINEAR;
+   ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   if (d->CreateImage(dh, &ci, NULL, img) != VK_SUCCESS)
+      return false;
+   VkMemoryRequirements mr;
+   d->GetImageMemoryRequirements(dh, *img, &mr);
+   int type = -1;
+   for (uint32_t i = 0; i < dev->physical_device->memory.type_count; i++) {
+      if (!(mr.memoryTypeBits & (1u << i)))
+         continue;
+      VkMemoryPropertyFlags f = dev->physical_device->memory.types[i];
+      if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         continue;
+      if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
+         type = (int) i;
+         break;
+      }
+      if (type < 0)
+         type = (int) i;
+   }
+   if (type < 0)
+      return false;
+   VkMemoryAllocateInfo ai = {};
+   ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+   ai.allocationSize = mr.size;
+   ai.memoryTypeIndex = (uint32_t) type;
+   if (d->AllocateMemory(dh, &ai, NULL, mem) != VK_SUCCESS)
+      return false;
+   if (d->BindImageMemory(dh, *img, *mem, 0) != VK_SUCCESS)
+      return false;
+   void *p = NULL;
+   if (d->MapMemory(dh, *mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)
+      return false;
+   *map = (uint8_t *) p;
+   VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+   VkSubresourceLayout lay;
+   d->GetImageSubresourceLayout(dh, *img, &sub, &lay);
+   *off = lay.offset;
+   *pitch = lay.rowPitch;
+   VkImageViewCreateInfo vi = {};
+   vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+   vi.image = *img;
+   vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+   vi.format = fmt;
+   vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+   return d->CreateImageView(dh, &vi, NULL, view) == VK_SUCCESS;
+}
+
+static struct {
+   std::mutex mtx;
+   struct {
+      bool ready, init_failed;
+      struct tu_device *dev;
+      unsigned nuav;
+      uint32_t W[PONS_CSF_MAX_UAVS], H[PONS_CSF_MAX_UAVS], bpp[PONS_CSF_MAX_UAVS];
+      VkFormat fmt[PONS_CSF_MAX_UAVS];
+      /* [0] = orig, [1] = fused */
+      VkImage img[2][PONS_CSF_MAX_UAVS];
+      VkDeviceMemory mem[2][PONS_CSF_MAX_UAVS];
+      VkImageView view[2][PONS_CSF_MAX_UAVS];
+      uint8_t *map[2][PONS_CSF_MAX_UAVS];
+      VkDeviceSize off[2][PONS_CSF_MAX_UAVS], pitch[2][PONS_CSF_MAX_UAVS];
+      struct tu_bo *desc_bo;
+      uint32_t desc_stride;
+      struct tu_bo *done_bo;
+      uint32_t pending, next_id, every, since, first;
+      uint64_t samples, bad_samples, empty_samples;
+   } p[PONS_CSF_NUM_PAIRS];
+} s_csf_g2;
+
+static void
+pons_csf_g2_poll(struct tu_device *dev, int pair)
+{
+   std::lock_guard<std::mutex> g(s_csf_g2.mtx);
+   auto &G = s_csf_g2.p[pair];
+   if (!G.pending || !G.ready || G.dev != dev)
+      return;
+   uint32_t done = *(volatile uint32_t *) G.done_bo->map;
+   if (done != G.pending)
+      return;
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkMappedMemoryRange r[2 * PONS_CSF_MAX_UAVS] = {};
+   uint32_t nr = 0;
+   for (unsigned side = 0; side < 2; side++) {
+      for (unsigned u = 0; u < G.nuav; u++) {
+         r[nr].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+         r[nr].memory = G.mem[side][u];
+         r[nr].size = VK_WHOLE_SIZE;
+         nr++;
+      }
+   }
+   d->InvalidateMappedMemoryRanges(dh, nr, r);
+
+   uint64_t total_bad = 0, total_nz = 0;
+   char summary[512] = "";
+   size_t sl = 0;
+   for (unsigned u = 0; u < G.nuav; u++) {
+      const uint32_t W = G.W[u], H = G.H[u], bpp = G.bpp[u];
+      uint64_t bad = 0, nz = 0;
+      int fx = -1, fy = -1;
+      uint64_t fo = 0, ff = 0;
+      for (uint32_t y = 0; y < H; y++) {
+         const uint8_t *a = G.map[0][u] + G.off[0][u] + y * G.pitch[0][u];
+         const uint8_t *b = G.map[1][u] + G.off[1][u] + y * G.pitch[1][u];
+         if ((y & 7) == 0) {
+            for (uint32_t x = 0; x < W; x += 8) {
+               uint64_t v = 0;
+               memcpy(&v, a + (size_t) x * bpp, bpp);
+               if (v != 0)
+                  nz++;
+            }
+         }
+         if (!memcmp(a, b, (size_t) W * bpp))
+            continue;
+         for (uint32_t x = 0; x < W; x++) {
+            if (!memcmp(a + (size_t) x * bpp, b + (size_t) x * bpp, bpp))
+               continue;
+            if (!bad) {
+               fx = (int) x; fy = (int) y;
+               memcpy(&fo, a + (size_t) x * bpp, bpp);
+               memcpy(&ff, b + (size_t) x * bpp, bpp);
+            }
+            bad++;
+         }
+      }
+      total_bad += bad;
+      total_nz += nz;
+      sl += (size_t) snprintf(summary + sl, sizeof(summary) - sl,
+                              "%su%u(%ux%u %uB): %llu/%llu diff (nz=%llu)",
+                              u ? ", " : "", u, W, H, bpp,
+                              (unsigned long long) bad, (unsigned long long) W * H,
+                              (unsigned long long) nz);
+      if (bad)
+         sl += (size_t) snprintf(summary + sl, sizeof(summary) - sl,
+                                 " [first (%d,%d) orig=0x%llx fused=0x%llx]",
+                                 fx, fy, (unsigned long long) fo, (unsigned long long) ff);
+   }
+   const uint32_t sid = G.pending;
+   G.pending = 0;
+   if (total_nz == 0) {
+      G.empty_samples++;
+      fprintf(stderr, "[%s G2] sample #%u EMPTY (%s; empty=%llu)\n",
+              pons_csf_pair_name(pair), sid, summary, (unsigned long long) G.empty_samples);
+      return;
+   }
+   G.samples++;
+   if (total_bad)
+      G.bad_samples++;
+   fprintf(stderr, "[%s G2] sample #%u %s: %s (pass=%llu/%llu)\n",
+           pons_csf_pair_name(pair), sid, total_bad ? "FAIL" : "PASS", summary,
+           (unsigned long long) (G.samples - G.bad_samples),
+           (unsigned long long) G.samples);
+}
+
+static bool
+pons_csf_g2_want(int pair, uint32_t *sample_out)
+{
+   std::lock_guard<std::mutex> g(s_csf_g2.mtx);
+   auto &G = s_csf_g2.p[pair];
+   if (!G.every) {
+      const char *ev = pair == PONS_CSF_SSR ? getenv("TU_FUSE_SSR_G2_EVERY")
+                                            : getenv("TU_FUSE_SSAO_G2_EVERY");
+      const char *fv = pair == PONS_CSF_SSR ? getenv("TU_FUSE_SSR_G2_FIRST")
+                                            : getenv("TU_FUSE_SSAO_G2_FIRST");
+      int e = ev && ev[0] ? atoi(ev) : 30;
+      int f = fv && fv[0] ? atoi(fv) : 3;
+      G.every = e > 0 ? (uint32_t) e : 30;
+      G.first = f >= 0 ? (uint32_t) f : 3;
+   }
+   if (G.init_failed || G.pending)
+      return false;
+   if (G.samples < G.first || ++G.since >= G.every) {
+      G.since = 0;
+      G.pending = ++G.next_id;
+      *sample_out = G.pending;
+      return true;
+   }
+   return false;
+}
+
+static bool
+pons_csf_g2_init_locked(struct tu_device *dev, int pair, unsigned nuav,
+                        const uint32_t *W, const uint32_t *H,
+                        const VkFormat *fmt, const uint32_t *bpp, uint32_t set_sz)
+{
+   auto &G = s_csf_g2.p[pair];
+   if (G.ready) {
+      if (G.nuav != nuav || set_sz > G.desc_stride)
+         return false;
+      for (unsigned u = 0; u < nuav; u++)
+         if (G.W[u] != W[u] || G.H[u] != H[u] || G.fmt[u] != fmt[u])
+            return false;
+      return true;
+   }
+   if (G.init_failed)
+      return false;
+   G.init_failed = true;
+   for (unsigned side = 0; side < 2; side++) {
+      for (unsigned u = 0; u < nuav; u++) {
+         if (!pons_csf_scratch_storage_image(dev, W[u], H[u], fmt[u],
+                                             &G.img[side][u], &G.mem[side][u], &G.view[side][u],
+                                             &G.map[side][u], &G.off[side][u], &G.pitch[side][u]))
+            return false;
+      }
+   }
+   uint32_t stride = align(MAX2(set_sz, 4096u), 256u);
+   if (tu_bo_init_new(dev, NULL, &G.desc_bo, (uint64_t) stride * 2u,
+                      TU_BO_ALLOC_NO_FLAGS, "pons_csf_g2_desc") != VK_SUCCESS ||
+       tu_bo_map(dev, G.desc_bo, NULL) != VK_SUCCESS)
+      return false;
+   if (tu_bo_init_new(dev, NULL, &G.done_bo, 4096, TU_BO_ALLOC_NO_FLAGS,
+                      "pons_csf_g2_done") != VK_SUCCESS ||
+       tu_bo_map(dev, G.done_bo, NULL) != VK_SUCCESS)
+      return false;
+   *(volatile uint32_t *) G.done_bo->map = 0;
+   G.dev = dev;
+   G.nuav = nuav;
+   G.desc_stride = stride;
+   for (unsigned u = 0; u < nuav; u++) {
+      G.W[u] = W[u]; G.H[u] = H[u]; G.fmt[u] = fmt[u]; G.bpp[u] = bpp[u];
+   }
+   G.ready = true;
+   G.init_failed = false;
+   fprintf(stderr, "[%s G2] scratch ready: nuav=%u u0=%ux%u(%uB)%s\n",
+           pons_csf_pair_name(pair), nuav, W[0], H[0], bpp[0],
+           nuav > 1 ? " + u1" : "");
+   return true;
+}
+
+template <chip CHIP>
+static uint32_t *
+pons_csf_desc_at(const struct tu_descriptor_set *set, unsigned desc_idx,
+                 VkDescriptorType *type_out)
+{
+   if (!set || !set->layout || !set->mapped_ptr)
+      return NULL;
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   const uint32_t want_off = desc_idx * desc_bytes;
+   if (want_off + desc_bytes > set->layout->size)
+      return NULL;
+   const struct tu_descriptor_set_layout *L = set->layout;
+   for (uint32_t b = 0; b < L->binding_count; b++) {
+      const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+      if (!B->size || !B->array_size)
+         continue;
+      if (want_off >= B->offset && want_off < B->offset + (uint32_t) B->size * B->array_size) {
+         if ((want_off - B->offset) % B->size != 0)
+            return NULL;
+         if (type_out)
+            *type_out = B->type;
+         return set->mapped_ptr + want_off / 4;
+      }
+   }
+   return NULL;
+}
+
+template <chip CHIP>
+static bool
+pons_csf_sampler_is_nearest(const uint32_t *sd)
+{
+   if (CHIP >= A8XX) {
+      return (sd[0] & (A8XX_TEX_SAMP_0_XY_MAG__MASK | A8XX_TEX_SAMP_0_XY_MIN__MASK)) == 0;
+   } else {
+      return (sd[0] & (A6XX_TEX_SAMP_0_XY_MAG__MASK | A6XX_TEX_SAMP_0_XY_MIN__MASK)) == 0;
+   }
+}
+
+/* Allocate spare bindless slots for producer's sets (prod_mask) above
+ * cons_used and below reserved_set_idx (preferring slots >= 4 when free). */
+static bool
+pons_csf_alloc_slots(struct tu_device *dev, uint32_t prod_mask,
+                     uint32_t cons_used, uint32_t *slots_out)
+{
+   unsigned usable = MAX_SETS;
+   int res = dev->physical_device->reserved_set_idx;
+   if (res >= 0 && (unsigned) res < usable)
+      usable = (unsigned) res;
+   uint32_t slots = 0xffffffffu;
+   uint32_t taken = cons_used;
+   for (unsigned s = 0; s < MAX_SETS; s++) {
+      if (!(prod_mask & (1u << s)))
+         continue;
+      unsigned pick = PONS_C2_NO_SLOT;
+      for (unsigned cand = 4; cand < usable; cand++) {
+         if (!(taken & (1u << cand))) {
+            pick = cand;
+            break;
+         }
+      }
+      if (pick == PONS_C2_NO_SLOT) {
+         for (unsigned cand = 0; cand < usable; cand++) {
+            if (!(taken & (1u << cand))) {
+               pick = cand;
+               break;
+            }
+         }
+      }
+      if (pick == PONS_C2_NO_SLOT)
+         return false;
+      taken |= 1u << pick;
+      slots = (slots & ~(0xfu << (4 * s))) | (pick << (4 * s));
+   }
+   *slots_out = slots;
+   return true;
+}
+
+template <chip CHIP>
+static void
+pons_csf_emit_fused_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info,
+                             struct tu_shader *fused_sh, uint32_t prod_mask, uint32_t slots,
+                             const uint64_t *prod_set_iova)
+{
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   struct tu_shader *osh = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   const uint32_t omax = ds->max_sets_bound;
+   uint64_t oiova[MAX_SETS];
+   struct tu_descriptor_set *osets[MAX_SETS];
+   uint32_t top = omax;
+   const uint32_t oraw = cmd->pons_csf.fuse_raw;
+
+   cmd->state.shaders[MESA_SHADER_COMPUTE] = fused_sh;
+   cmd->state.cs_pipeline_dirty = true;
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   for (unsigned s = 0; s < MAX_SETS; s++) {
+      oiova[s] = ds->set_iova[s];
+      osets[s] = ds->sets[s];
+   }
+   for (unsigned s = 0; s < MAX_SETS; s++) {
+      if (!(prod_mask & (1u << s)))
+         continue;
+      unsigned sl = pons_c2_slot(slots, s);
+      ds->set_iova[sl] = prod_set_iova[s];
+      ds->sets[sl] = NULL;
+      cmd->pons_csf.fuse_raw |= 1u << sl;
+      top = MAX2(top, sl + 1);
+   }
+   ds->max_sets_bound = top;
+
+   tu_dispatch<CHIP>(cmd, info);
+
+   cmd->state.shaders[MESA_SHADER_COMPUTE] = osh;
+   cmd->state.cs_pipeline_dirty = true;
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   for (unsigned s = 0; s < MAX_SETS; s++) {
+      ds->set_iova[s] = oiova[s];
+      ds->sets[s] = osets[s];
+   }
+   ds->max_sets_bound = omax;
+   cmd->pons_csf.fuse_raw = oraw;
+}
+
+template <chip CHIP>
+static bool
+pons_csf_dispatch_producer(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info,
+                           const struct pons_csf_shader_info *si)
+{
+   const int pair = si->pair;
+   auto &st = cmd->pons_csf.p[pair];
+   if (pons_csf_mode(pair) == 9)
+      pons_csf_g2_poll(cmd->device, pair);
+
+   if (st.armed && !st.decided) {
+      st.decided = true;
+      st.armed = false;
+      pons_csf_decision(cmd, pair, false, "another producer dispatch before consumer");
+      pons_csf_refresh_flags(cmd);
+   }
+
+   const char *why = NULL;
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_pred_bit)
+      why = "no CP predicate bits";
+   else if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      why = "secondary cmdbuf";
+   else if (cmd->state.pass)
+      why = "inside render pass";
+   else if (cmd->lpac_active && !cmd->lpac_sealed)
+      why = "LPAC prefix open";
+   else if (info->indirect || info->unaligned)
+      why = "indirect/unaligned dispatch";
+   else if (si->nuav != 1)
+      why = "producer nuav != 1";
+
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   uint32_t *duav = NULL;
+   VkDescriptorType uav_type = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+   uint32_t W = 0, H = 0;
+   enum a6xx_format hw_fmt = FMT6_NONE;
+   uint64_t uav_va = 0;
+   if (!why) {
+      for (unsigned s = 0; s < MAX_SETS; s++) {
+         if (!(si->set_mask & (1u << s)))
+            continue;
+         if (!ds->sets[s] || !ds->sets[s]->layout || !ds->sets[s]->mapped_ptr) {
+            why = "producer descriptor set not bound/mapped";
+            break;
+         }
+      }
+   }
+   if (!why) {
+      duav = pons_csf_desc_at<CHIP>(ds->sets[si->uav_set[0]], si->uav_desc[0], &uav_type);
+      if (!duav || uav_type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+         why = "producer UAV descriptor not STORAGE_IMAGE";
+      } else {
+         hw_fmt = tu_desc_get_format<CHIP>(duav);
+         tu_desc_get_dim<CHIP>(duav, &W, &H);
+         uav_va = tu_desc_get_addr<CHIP>(duav);
+         enum a6xx_format want_fmt = (pair == PONS_CSF_SSR) ? FMT6_16_16_16_16_FLOAT
+                                                            : FMT6_8_8_8_8_UNORM;
+         if (hw_fmt != want_fmt)
+            why = "producer UAV format mismatch";
+         else if (!W || !H || info->blocks[0] * si->local_size[0] != W ||
+                  info->blocks[1] * si->local_size[1] != H || info->blocks[2] != 1)
+            why = "producer grid != UAV extent / local_size";
+         else if (!uav_va)
+            why = "producer UAV addr 0";
+      }
+   }
+
+   uint64_t seq;
+   {
+      std::lock_guard<std::mutex> g(s_csfa.mtx);
+      seq = ++s_csfa.next_seq[pair];
+   }
+   if (why) {
+      if (pons_csf_log_on(pair))
+         fprintf(stderr, "[%s] #%llu NOT ARMED: %s\n",
+                 pons_csf_pair_name(pair), (unsigned long long) seq, why);
+      return false;
+   }
+
+   /* Collect producer input image/buffer VAs (excluding its own UAV) */
+   uint32_t nin = 0;
+   uint64_t in_va[24];
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   for (unsigned s = 0; s < MAX_SETS; s++) {
+      if (!(si->set_mask & (1u << s)))
+         continue;
+      const struct tu_descriptor_set *set = ds->sets[s];
+      const struct tu_descriptor_set_layout *L = set->layout;
+      for (uint32_t b = 0; b < L->binding_count && nin < ARRAY_SIZE(in_va); b++) {
+         const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+         if (B->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+             B->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             B->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            continue;
+         for (uint32_t e = 0; e < B->array_size && nin < ARRAY_SIZE(in_va); e++) {
+            uint32_t off = B->offset + e * (uint32_t) B->size;
+            if (off + desc_bytes > L->size)
+               break;
+            uint32_t *d = set->mapped_ptr + off / 4;
+            uint64_t va = tu_desc_get_addr<CHIP>(d);
+            if (va && va != uav_va)
+               in_va[nin++] = va;
+         }
+      }
+   }
+
+   /* If an earlier skip of the same pair wrote this exact UAV and this producer
+    * does not read it, the old UAV is being cleanly overwritten -> retire skip. */
+   if (st.skip_on && st.skip_va == uav_va) {
+      bool reads_old = false;
+      for (uint32_t i = 0; i < nin; i++)
+         if (in_va[i] == uav_va)
+            reads_old = true;
+      if (!reads_old) {
+         pons_csf_unwatch(pair, st.skip_seq);
+         st.skip_on = false;
+         pons_csf_refresh_flags(cmd);
+      }
+   }
+
+   if (__builtin_expect(!cmd->lpac_sealed, 0))
+      tu_lpac_seal_why(cmd, "pons_csf");
+   const uint32_t pred_bit = PONS_CSF_PRED_BASE + (uint32_t) pair;
+   struct tu_cs *cs = &cmd->cs;
+   tu_emit_cache_flush<CHIP>(cmd);
+   tu7_set_pred_mask(cs, 1u << pred_bit, 1u << pred_bit);
+   uint32_t *run_val = cs->cur - 1;
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(pred_bit));
+   tu_dispatch<CHIP>(cmd, info);
+   tu_cond_exec_end(cs);
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   cmd->state.cs_pipeline_dirty = true;
+
+   st.armed = true;
+   st.decided = false;
+   st.seq = seq;
+   st.prod_id = si->id;
+   st.run_val = run_val;
+   st.pred_bit = pred_bit;
+   for (unsigned i = 0; i < 3; i++) {
+      st.blocks[i] = info->blocks[i];
+      st.offsets[i] = info->offsets[i];
+   }
+   st.W = W; st.H = H; st.hw_fmt = (uint32_t) hw_fmt;
+   st.uav_set = si->uav_set[0];
+   st.uav_desc = si->uav_desc[0];
+   st.uav_va = uav_va;
+   uint32_t bpp = (pair == PONS_CSF_SSR) ? 8u : 4u;
+   st.uav_lo = uav_va;
+   st.uav_hi = uav_va + (uint64_t) W * H * bpp;
+   st.prod_mask = si->set_mask;
+   for (unsigned s = 0; s < MAX_SETS; s++)
+      st.prod_set_iova[s] = (si->set_mask & (1u << s)) ? ds->set_iova[s] : 0;
+   st.nin = nin;
+   memcpy(st.in_va, in_va, nin * sizeof(uint64_t));
+   st.nbtw = 0;
+   st.why = NULL;
+   pons_csf_refresh_flags(cmd);
+   return true;
+}
+
+template <chip CHIP>
+static bool
+pons_csf_dispatch_consumer(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info,
+                           struct tu_shader *cons_sh, const struct pons_csf_shader_info *si)
+{
+   const int pair = si->pair;
+   auto &st = cmd->pons_csf.p[pair];
+   if (pons_csf_mode(pair) == 9)
+      pons_csf_g2_poll(cmd->device, pair);
+   if (!st.armed || st.decided)
+      return false;
+
+   st.decided = true;
+   st.armed = false;
+   pons_csf_refresh_flags(cmd);
+
+   const char *why = NULL;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      why = "consumer in secondary cmdbuf";
+   else if (cmd->state.pass)
+      why = "consumer inside render pass";
+   else if (info->indirect || info->unaligned)
+      why = "consumer indirect/unaligned";
+   else if (info->blocks[0] != st.blocks[0] || info->blocks[1] != st.blocks[1] ||
+            info->blocks[2] != st.blocks[2] ||
+            info->offsets[0] != st.offsets[0] || info->offsets[1] != st.offsets[1] ||
+            info->offsets[2] != st.offsets[2])
+      why = "consumer grid/offset mismatch";
+
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   unsigned tex_set = 0, tex_desc = 0;
+   unsigned tex_hits = 0;
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   if (!why) {
+      for (unsigned s = 0; s < MAX_SETS; s++) {
+         if (!(si->set_mask & (1u << s)))
+            continue;
+         if (!ds->sets[s] || !ds->sets[s]->layout || !ds->sets[s]->mapped_ptr) {
+            why = "consumer set not bound/mapped";
+            break;
+         }
+         const struct tu_descriptor_set *set = ds->sets[s];
+         const struct tu_descriptor_set_layout *L = set->layout;
+         for (uint32_t b = 0; b < L->binding_count; b++) {
+            const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+            if (B->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                B->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+               continue;
+            for (uint32_t e = 0; e < B->array_size; e++) {
+               uint32_t off = B->offset + e * (uint32_t) B->size;
+               if (off + desc_bytes > L->size)
+                  break;
+               uint32_t *d = set->mapped_ptr + off / 4;
+               if (tu_desc_get_addr<CHIP>(d) != st.uav_va)
+                  continue;
+               uint32_t tw = 0, th = 0;
+               tu_desc_get_dim<CHIP>(d, &tw, &th);
+               if ((uint32_t) tu_desc_get_format<CHIP>(d) != st.hw_fmt ||
+                   tw != st.W || th != st.H) {
+                  why = "consumer SAMPLED_IMAGE format/extent mismatch";
+                  break;
+               }
+               tex_set = s;
+               tex_desc = off / desc_bytes;
+               tex_hits++;
+            }
+            if (why) break;
+         }
+         if (why) break;
+      }
+      if (!why && tex_hits != 1)
+         why = "consumer does not bind producer UAV as 1 SAMPLED_IMAGE";
+   }
+
+   /* Verify sampler is NEAREST for SSR (txl) */
+   if (!why && pair == PONS_CSF_SSR) {
+      bool has_samp = false;
+      unsigned sset = 0, sdesc = 0;
+      if (!pons_csf_consumer_sampler(cons_sh, tex_set, tex_desc, &has_samp, &sset, &sdesc)) {
+         why = "could not identify consumer sampler for target read";
+      } else if (has_samp) {
+         VkDescriptorType stype = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+         uint32_t *sd = pons_csf_desc_at<CHIP>(ds->sets[sset], sdesc, &stype);
+         if (!sd || (stype != VK_DESCRIPTOR_TYPE_SAMPLER &&
+                     stype != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER))
+            why = "consumer sampler descriptor not mapped";
+         else if (!pons_csf_sampler_is_nearest<CHIP>(sd))
+            why = "consumer sampler is not NEAREST";
+      }
+   }
+
+   /* Check consumer UAV outputs don't alias producer UAV or producer inputs */
+   uint32_t uav_W[PONS_CSF_MAX_UAVS] = {}, uav_H[PONS_CSF_MAX_UAVS] = {}, uav_bpp[PONS_CSF_MAX_UAVS] = {};
+   VkFormat uav_vkfmt[PONS_CSF_MAX_UAVS] = {};
+   if (!why) {
+      if (si->nuav == 0 || si->nuav > PONS_CSF_MAX_UAVS) {
+         why = "consumer has unexpected UAV count";
+      } else {
+         for (unsigned u = 0; u < si->nuav; u++) {
+            VkDescriptorType utype = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+            uint32_t *du = pons_csf_desc_at<CHIP>(ds->sets[si->uav_set[u]], si->uav_desc[u], &utype);
+            if (!du || utype != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+               why = "consumer UAV not STORAGE_IMAGE";
+               break;
+            }
+            uint64_t uva = tu_desc_get_addr<CHIP>(du);
+            if (uva == st.uav_va) {
+               why = "consumer UAV aliases producer UAV";
+               break;
+            }
+            for (uint32_t k = 0; k < st.nin; k++) {
+               if (uva == st.in_va[k]) {
+                  why = "consumer UAV aliases producer input";
+                  break;
+               }
+            }
+            if (why) break;
+            tu_desc_get_dim<CHIP>(du, &uav_W[u], &uav_H[u]);
+            pons_csf_hwfmt_to_vk(tu_desc_get_format<CHIP>(du), &uav_vkfmt[u], &uav_bpp[u]);
+         }
+      }
+   }
+
+   uint32_t slots = 0xffffffffu;
+   if (!why) {
+      uint32_t cons_used = si->set_mask;
+      for (unsigned s = 0; s < ds->max_sets_bound && s < MAX_SETS; s++)
+         cons_used |= 1u << s;
+      if (!pons_csf_alloc_slots(cmd->device, st.prod_mask, cons_used, &slots))
+         why = "no spare bindless slot for producer sets";
+   }
+
+   struct tu_shader *fused_sh = NULL;
+   if (!why) {
+      const char *bwhy = NULL;
+      fused_sh = pons_csf_fused_shader(cmd->device, cons_sh, st.prod_id,
+                                       st.uav_set, st.uav_desc,
+                                       tex_set, tex_desc, slots, &bwhy);
+      if (!fused_sh)
+         why = bwhy ? bwhy : "fused CS build failed";
+   }
+
+   if (why) {
+      pons_csf_decision(cmd, pair, false, why);
+      return false;
+   }
+
+   if (__builtin_expect(!cmd->lpac_sealed, 0))
+      tu_lpac_seal_why(cmd, "pons_csf");
+   const int mode = pons_csf_mode(pair);
+   if (mode == 9) {
+      /* G2 mode: run original consumer into real outputs first (frame untouched) */
+      tu_dispatch<CHIP>(cmd, info);
+      pons_csf_decision(cmd, pair, true, "G2 mode 9 (orig frame + scratch verify)");
+
+      /* Verify all consumer UAVs are in the same descriptor set & supported format */
+      bool g2_ok = true;
+      for (unsigned u = 0; u < si->nuav; u++) {
+         if (si->uav_set[u] != si->uav_set[0] || !uav_bpp[u] || !uav_W[u] || !uav_H[u])
+            g2_ok = false;
+      }
+      uint32_t sample = 0;
+      if (!g2_ok || !pons_csf_g2_want(pair, &sample))
+         return true;
+
+      const unsigned uset = si->uav_set[0];
+      const struct tu_descriptor_set *orig_set = ds->sets[uset];
+      const uint32_t set_sz = orig_set->layout->size;
+      uint64_t desc_iova0 = 0, desc_iova1 = 0, done_iova = 0;
+      {
+         std::lock_guard<std::mutex> g(s_csf_g2.mtx);
+         auto &G = s_csf_g2.p[pair];
+         if (!pons_csf_g2_init_locked(cmd->device, pair, si->nuav, uav_W, uav_H,
+                                      uav_vkfmt, uav_bpp, set_sz)) {
+            fprintf(stderr, "[%s G2] scratch init failed, G2 disabled\n",
+                    pons_csf_pair_name(pair));
+            G.pending = 0;
+            return true;
+         }
+         uint8_t *m0 = (uint8_t *) G.desc_bo->map;
+         uint8_t *m1 = m0 + G.desc_stride;
+         memcpy(m0, orig_set->mapped_ptr, set_sz);
+         memcpy(m1, orig_set->mapped_ptr, set_sz);
+         for (unsigned u = 0; u < si->nuav; u++) {
+            VK_FROM_HANDLE(tu_image_view, va, G.view[0][u]);
+            VK_FROM_HANDLE(tu_image_view, vb, G.view[1][u]);
+            uint32_t off = (uint32_t) si->uav_desc[u] * desc_bytes;
+            memcpy(m0 + off, va->view.storage_descriptor, sizeof(va->view.storage_descriptor));
+            memcpy(m1 + off, vb->view.storage_descriptor, sizeof(vb->view.storage_descriptor));
+         }
+         desc_iova0 = G.desc_bo->iova | BINDLESS_DESCRIPTOR_64B;
+         desc_iova1 = (G.desc_bo->iova + G.desc_stride) | BINDLESS_DESCRIPTOR_64B;
+         done_iova = G.done_bo->iova;
+      }
+
+      cmd->pons_csf.in_g2 = true;
+      const uint64_t saved_iova = ds->set_iova[uset];
+      /* PONS v134: flush/invalidate UCHE so reused G.desc_bo never serves stale descriptors */
+      tu_emit_cache_flush<CHIP>(cmd);
+      /* Replay 1: ORIGINAL consumer into scratch A */
+      ds->set_iova[uset] = desc_iova0;
+      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      tu_dispatch<CHIP>(cmd, info);
+
+      /* Replay 2: FUSED consumer into scratch B */
+      ds->set_iova[uset] = desc_iova1;
+      pons_csf_emit_fused_dispatch<CHIP>(cmd, info, fused_sh, st.prod_mask, slots,
+                                         st.prod_set_iova);
+      ds->set_iova[uset] = saved_iova;
+      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      cmd->state.cs_pipeline_dirty = true;
+      cmd->pons_csf.in_g2 = false;
+
+      /* Flush compute writes to host and write completion marker */
+      VkCommandBuffer h = tu_cmd_buffer_to_handle(cmd);
+      VkMemoryBarrier2 mb = {};
+      mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+      mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+      mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+      VkDependencyInfo di = {};
+      di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+      di.memoryBarrierCount = 1;
+      di.pMemoryBarriers = &mb;
+      tu_CmdPipelineBarrier2(h, &di);
+      tu_emit_cache_flush<CHIP>(cmd);
+      struct tu_cs *cs = &cmd->cs;
+      tu_cs_emit_wfi(cs);
+      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+      tu_cs_emit_qw(cs, done_iova);
+      tu_cs_emit(cs, sample);
+      return true;
+   }
+
+   /* Mode 1 (safe: producer stays enabled) or Mode 2 (aggressive: skip producer) */
+   if (mode == 2)
+      *st.run_val = 0;
+
+   pons_csf_emit_fused_dispatch<CHIP>(cmd, info, fused_sh, st.prod_mask, slots,
+                                      st.prod_set_iova);
+
+   if (mode == 2) {
+      /* Arm mode-2 later-reader watch AFTER emitting fused consumer */
+      st.skip_on = true;
+      st.skip_val = st.run_val;
+      st.skip_orig = 1u << st.pred_bit;
+      st.skip_seq = st.seq;
+      st.skip_va = st.uav_va;
+      st.skip_lo = st.uav_lo;
+      st.skip_hi = st.uav_hi;
+      {
+         std::lock_guard<std::mutex> g(s_csfa.mtx);
+         s_csfa.watch_seq[pair] = st.seq;
+         s_csfa.watch_lo[pair] = st.uav_lo;
+         s_csfa.watch_hi[pair] = st.uav_hi;
+      }
+      pons_csf_refresh_flags(cmd);
+   }
+   pons_csf_decision(cmd, pair, true, mode == 2 ? "mode 2 (producer skipped)" : "mode 1 (safe, producer kept)");
+   return true;
+}
+
+template <chip CHIP>
+static bool
+pons_csf_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info)
+{
+   struct tu_shader *sh = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   if (!sh || !sh->pons_csf_role)
+      return false;
+   struct pons_csf_shader_info si;
+   if (!pons_csf_get_info(sh, &si) || !pons_csf_mode(si.pair))
+      return false;
+   if (si.kind == 1)
+      return pons_csf_dispatch_producer<CHIP>(cmd, info, &si);
+   if (si.kind == 2)
+      return pons_csf_dispatch_consumer<CHIP>(cmd, info, sh, &si);
+   return false;
+}
+/* ==== end PONS v131 CS (dispatch & G2) ==================================== */
+
+
+
+/* ==== PONS v131 C5: cs.0cdb6e2c dispatch intercept & MRT0 patch ========== */
+static void pons_c5_g2_poll(struct tu_device *dev);
+static bool pons_c5_g2_want(uint32_t *sample);
+template <chip CHIP>
+static void pons_c5_g2_capture(struct tu_cmd_buffer *cmd, uint32_t sample,
+                               const struct pons_c5_view_rec *dst_rec);
+
+template <chip CHIP>
+static const char *
+pons_c5_check_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info,
+                       struct tu_shader *sh, struct pons_c5_view_rec *dst_out)
+{
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_pred_bit)
+      return "no CP predicate bits on this GPU";
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      return "secondary command buffer";
+   if (cmd->state.pass)
+      return "inside a render pass";
+   if (cmd->lpac_active && !cmd->lpac_sealed)
+      return "v119 LPAC prefix still open";
+   if (info->indirect || info->unaligned)
+      return "indirect/unaligned dispatch";
+   if (!cmd->pons_c5.armed || cmd->pons_c5.decided)
+      return "no armed RP fs.035d5a95 immediately preceding";
+   const uint16_t *ls = sh->variant->local_size;
+   if (ls[0] != 32 || ls[1] != 32 || ls[2] != 1)
+      return "local size != 32x32x1";
+   const uint32_t W = cmd->pons_c5.arm_w, H = cmd->pons_c5.arm_h;
+   if (info->blocks[0] * 32 != W || info->blocks[1] * 32 != H || info->blocks[2] != 1)
+      return "grid * 32 != att0 extent";
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   struct tu_descriptor_set *set = ds->sets[0];
+   if (!set || !set->layout || !set->mapped_ptr || set->layout->binding_count < 3)
+      return "CS set 0 not bound/mapped";
+   const struct tu_descriptor_set_binding_layout *B = set->layout->binding;
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   if (B[0].type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+       B[1].type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+       B[2].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+       B[0].offset != 0 * desc_bytes || B[1].offset != 1 * desc_bytes ||
+       B[2].offset != 2 * desc_bytes)
+      return "CS set 0 binding layout mismatch";
+   uint32_t *d0 = set->mapped_ptr + B[0].offset / 4;
+   uint32_t *d1 = set->mapped_ptr + B[1].offset / 4;
+   if (tu_desc_get_format<CHIP>(d0) != FMT6_16_16_16_16_FLOAT ||
+       tu_desc_get_type<CHIP>(d0) != A6XX_TEX_2D)
+      return "src (s0.b0) is not 2D RGBA16F";
+   if (tu_desc_get_format<CHIP>(d1) != FMT6_16_16_16_16_FLOAT ||
+       tu_desc_get_type<CHIP>(d1) != A6XX_TEX_2D)
+      return "dst (s0.b1) is not 2D RGBA16F";
+   uint32_t sw = 0, sh0 = 0, dw = 0, dh = 0;
+   tu_desc_get_dim<CHIP>(d0, &sw, &sh0);
+   tu_desc_get_dim<CHIP>(d1, &dw, &dh);
+   if (sw != W || sh0 != H || dw != W || dh != H)
+      return "src/dst extent != att0 extent";
+   const uint64_t src_va = tu_desc_get_addr<CHIP>(d0);
+   const uint64_t src_ubwc = tu_desc_get_ubwc<CHIP>(d0);
+   if (src_va != cmd->pons_c5.arm_va || src_ubwc != cmd->pons_c5.arm_ubwc)
+      return "src (s0.b0) != RP att0";
+   const uint64_t dst_va = tu_desc_get_addr<CHIP>(d1);
+   const uint64_t dst_ubwc = tu_desc_get_ubwc<CHIP>(d1);
+   if (!dst_va || dst_va == cmd->pons_c5.arm_va)
+      return "dst (s0.b1) invalid or aliases att0";
+   if (!pons_c5_iview_find(dst_va, dst_ubwc, W, H, dst_out))
+      return "dst image view not found (needs COLOR_ATTACHMENT_BIT, mip 0, RGBA16F, identity swizzle)";
+   if (dst_out->ubwc_enabled != cmd->pons_c5.arm_ubwc_en)
+      return "dst UBWC state != att0 UBWC state";
+   if (dst_out->img_lo < cmd->pons_c5.arm_hi && cmd->pons_c5.arm_lo < dst_out->img_hi)
+      return "dst image overlaps att0 image";
+   if (cmd->pons_c5.rp_src_va &&
+       cmd->pons_c5.rp_src_va >= dst_out->img_lo && cmd->pons_c5.rp_src_va < dst_out->img_hi)
+      return "dst image overlaps RP input image";
+   return NULL;
+}
+
+template <chip CHIP>
+static bool
+pons_c5_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info)
+{
+   struct tu_shader *sh = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   if (!sh || sh->pons_c5_kind != 2 || cmd->pons_c5.in_g2)
+      return false;
+   const int mode = pons_c5_mode();
+   if (mode == 9)
+      pons_c5_g2_poll(cmd->device);
+
+   struct pons_c5_view_rec dst = {};
+   const uint64_t seq = cmd->pons_c5.seq;
+   const char *why = pons_c5_check_dispatch<CHIP>(cmd, info, sh, &dst);
+   if (why) {
+      if (cmd->pons_c5.armed && !cmd->pons_c5.decided)
+         pons_c5_disarm(cmd, why);
+      else if (pons_c5_log_on())
+         fprintf(stderr, "[TU_FUSE_SSR_COPY] cs.0cdb6e2c NOT FUSED: %s\n", why);
+      return false;
+   }
+
+   /* Consumed the armed RP */
+   cmd->pons_c5.decided = true;
+   cmd->pons_c5.armed = false;
+
+   if (mode == 1) {
+      uint64_t ms;
+      {
+         std::lock_guard<std::mutex> g(s_c5.mtx);
+         ms = ++s_c5.matched_safe;
+      }
+      if (pons_c5_log_on() || ms <= 4)
+         fprintf(stderr, "[TU_FUSE_SSR_COPY] ssr#%llu MATCHED (mode 1 safe: RP+CS untouched, "
+                 "att0=0x%llx -> dst=0x%llx va=0x%llx %ux%u mips=%u ubwc=%d; matched=%llu)\n",
+                 (unsigned long long) seq, (unsigned long long) cmd->pons_c5.arm_lo,
+                 (unsigned long long) dst.img_lo, (unsigned long long) dst.base_addr,
+                 dst.width, dst.height, dst.mip_levels, (int) dst.ubwc_enabled,
+                 (unsigned long long) ms);
+      return false;
+   }
+
+   if (__builtin_expect(!cmd->lpac_sealed, 0))
+      tu_lpac_seal_why(cmd, "pons_c5");
+   if (mode == 9) {
+      /* Original CS runs completely untouched, then G2 replays RP into scratch UBWC mip0. */
+      tu_dispatch<CHIP>(cmd, info);
+      uint32_t sample = 0;
+      if (cmd->pons_c5.rp_sec && pons_c5_g2_want(&sample))
+         pons_c5_g2_capture<CHIP>(cmd, sample, &dst);
+      return true;
+   }
+
+   /* Mode 2 (aggressive): patch SYSMEM MRT0 in draw_cs -> dst mip 0, flush CCU->UCHE/TP,
+    * wrap cs.0cdb6e2c in host-patchable CP_COND_REG_EXEC(PONS_C5_PRED_CS = 0). */
+   if (cmd->pons_c5.skip_on)
+      pons_c5_seal(cmd, "next SSR copy");
+
+   const uint32_t patched[9] = {
+      (uint32_t) RB_MRT_BUF_INFO(CHIP, 0, .dword = dst.rb_mrt_buf_info).value,
+      (uint32_t) A6XX_RB_MRT_PITCH(0, dst.pitch).value,
+      (uint32_t) A6XX_RB_MRT_ARRAY_PITCH(0, dst.layer_size).value,
+      (uint32_t) dst.base_addr,
+      (uint32_t) (dst.base_addr >> 32),
+      (uint32_t) A6XX_SP_PS_MRT_REG(0, .dword = dst.sp_ps_mrt_reg).value,
+      (uint32_t) dst.ubwc_addr,
+      (uint32_t) (dst.ubwc_addr >> 32),
+      (uint32_t) A6XX_RB_COLOR_FLAG_BUFFER_PITCH(0, .dword = dst.flag_buffer_pitch).value,
+   };
+   for (unsigned k = 0; k < 9; k++) {
+      cmd->pons_c5.skip_mrt_ptrs[k] = cmd->pons_c5.mrt_ptrs[k];
+      cmd->pons_c5.skip_mrt_orig[k] = cmd->pons_c5.mrt_orig[k];
+      *cmd->pons_c5.mrt_ptrs[k] = patched[k];
+   }
+
+   /* Ensure RB CCU writes to dst mip 0 are flushed to memory and UCHE/TP is
+    * invalidated before any consumer reads dst, whether or not CS runs. */
+   cmd->state.cache.flush_bits |= TU_CMD_FLAG_CCU_CLEAN_COLOR |
+                                  TU_CMD_FLAG_CACHE_INVALIDATE |
+                                  TU_CMD_FLAG_WAIT_FOR_IDLE;
+   tu_emit_cache_flush<CHIP>(cmd);
+
+   struct tu_cs *cs = &cmd->cs;
+   tu7_set_pred_mask(cs, 1u << PONS_C5_PRED_CS, 0);   /* default: skip cs.0cdb6e2c */
+   uint32_t *cs_val = cs->cur - 1;
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(PONS_C5_PRED_CS));
+   tu_dispatch<CHIP>(cmd, info);
+   tu_cond_exec_end(cs);
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   cmd->state.cs_pipeline_dirty = true;
+
+   /* Arm reader watch on att0 AFTER tu_dispatch (so cs.0cdb6e2c's own s0.b0
+    * is not counted as a later reader!). */
+   cmd->pons_c5.cs_val = cs_val;
+   cmd->pons_c5.skip_seq = seq;
+   cmd->pons_c5.skip_lo = cmd->pons_c5.arm_lo;
+   cmd->pons_c5.skip_hi = cmd->pons_c5.arm_hi;
+   cmd->pons_c5.skip_on = true;
+   {
+      std::lock_guard<std::mutex> g(s_c5.mtx);
+      s_c5.watch_lo = cmd->pons_c5.skip_lo;
+      s_c5.watch_hi = cmd->pons_c5.skip_hi;
+      __atomic_store_n(&s_c5.watch_seq, seq, __ATOMIC_RELEASE);
+   }
+   if (pons_c5_log_on())
+      fprintf(stderr, "[TU_FUSE_SSR_COPY] ssr#%llu PATCHED MRT0 -> dst=0x%llx va=0x%llx "
+              "(%ux%u mips=%u), cs.0cdb6e2c predicated OFF, watching att0 [0x%llx, 0x%llx)\n",
+              (unsigned long long) seq, (unsigned long long) dst.img_lo,
+              (unsigned long long) dst.base_addr, dst.width, dst.height, dst.mip_levels,
+              (unsigned long long) cmd->pons_c5.skip_lo,
+              (unsigned long long) cmd->pons_c5.skip_hi);
+   return true;
+}
+/* ==== end PONS v131 C5 (dispatch) ======================================== */
+
+/* ==== PONS v133 SSR-Blur: dispatch + multi-mip G2 byte-exact verify ======= */
+#define PONS_SB_G2_MAX_MIPS 8u
+
+static bool
+pons_sb_scratch_rgba16f(struct tu_device *dev, uint32_t W, uint32_t H,
+                        VkImage *img, VkDeviceMemory *mem, VkImageView *view,
+                        uint8_t **map, VkDeviceSize *off, VkDeviceSize *pitch)
+{
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkImageCreateInfo ci = {};
+   ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+   ci.imageType = VK_IMAGE_TYPE_2D;
+   ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+   ci.extent = { W, H, 1 };
+   ci.mipLevels = 1;
+   ci.arrayLayers = 1;
+   ci.samples = VK_SAMPLE_COUNT_1_BIT;
+   ci.tiling = VK_IMAGE_TILING_LINEAR;
+   ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   if (d->CreateImage(dh, &ci, NULL, img) != VK_SUCCESS)
+      return false;
+   VkMemoryRequirements mr;
+   d->GetImageMemoryRequirements(dh, *img, &mr);
+   int type = -1;
+   for (uint32_t i = 0; i < dev->physical_device->memory.type_count; i++) {
+      if (!(mr.memoryTypeBits & (1u << i)))
+         continue;
+      VkMemoryPropertyFlags f = dev->physical_device->memory.types[i];
+      if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         continue;
+      if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
+         type = (int) i;
+         break;
+      }
+      if (type < 0)
+         type = (int) i;
+   }
+   if (type < 0)
+      return false;
+   VkMemoryAllocateInfo ai = {};
+   ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+   ai.allocationSize = mr.size;
+   ai.memoryTypeIndex = (uint32_t) type;
+   if (d->AllocateMemory(dh, &ai, NULL, mem) != VK_SUCCESS)
+      return false;
+   if (d->BindImageMemory(dh, *img, *mem, 0) != VK_SUCCESS)
+      return false;
+   void *p = NULL;
+   if (d->MapMemory(dh, *mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)
+      return false;
+   *map = (uint8_t *) p;
+   VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+   VkSubresourceLayout lay;
+   d->GetImageSubresourceLayout(dh, *img, &sub, &lay);
+   *off = lay.offset;
+   *pitch = lay.rowPitch;
+   VkImageViewCreateInfo vi = {};
+   vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+   vi.image = *img;
+   vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+   vi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+   vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+   return d->CreateImageView(dh, &vi, NULL, view) == VK_SUCCESS;
+}
+
+static struct {
+   std::mutex mtx;
+   uint32_t every, first;
+   struct {
+      bool used, ready, init_failed;
+      struct tu_device *dev;
+      uint32_t W, H;
+      /* [0] = orig 0676, [1] = fused 32x16 */
+      VkImage img[2];
+      VkDeviceMemory mem[2];
+      VkImageView view[2];
+      uint8_t *map[2];
+      VkDeviceSize off[2], pitch[2];
+      struct tu_bo *desc_bo;
+      uint32_t desc_stride;
+      struct tu_bo *done_bo;
+      uint32_t pending, next_id, since;
+      uint64_t samples, bad_samples, empty_samples;
+   } m[PONS_SB_G2_MAX_MIPS];
+} s_sb_g2;
+
+static void
+pons_sb_g2_poll_all(struct tu_device *dev)
+{
+   std::lock_guard<std::mutex> g(s_sb_g2.mtx);
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   for (unsigned idx = 0; idx < PONS_SB_G2_MAX_MIPS; idx++) {
+      auto &G = s_sb_g2.m[idx];
+      if (!G.used || !G.ready || !G.pending || G.dev != dev)
+         continue;
+      uint32_t done = *(volatile uint32_t *) G.done_bo->map;
+      if (done != G.pending)
+         continue;
+      VkMappedMemoryRange r[2] = {};
+      for (unsigned side = 0; side < 2; side++) {
+         r[side].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+         r[side].memory = G.mem[side];
+         r[side].size = VK_WHOLE_SIZE;
+      }
+      d->InvalidateMappedMemoryRanges(dh, 2, r);
+
+      const uint32_t W = G.W, H = G.H, bpp = 8u;
+      uint64_t bad = 0, nz = 0;
+      int fx = -1, fy = -1;
+      uint64_t fo = 0, ff = 0;
+      for (uint32_t y = 0; y < H; y++) {
+         const uint8_t *a = G.map[0] + G.off[0] + y * G.pitch[0];
+         const uint8_t *b = G.map[1] + G.off[1] + y * G.pitch[1];
+         if ((y & 3) == 0) {
+            for (uint32_t x = 0; x < W; x += 4) {
+               uint64_t v = 0;
+               memcpy(&v, a + (size_t) x * bpp, bpp);
+               if (v != 0) nz++;
+            }
+         }
+         if (!memcmp(a, b, (size_t) W * bpp))
+            continue;
+         for (uint32_t x = 0; x < W; x++) {
+            if (!memcmp(a + (size_t) x * bpp, b + (size_t) x * bpp, bpp))
+               continue;
+            if (!bad) {
+               fx = (int) x; fy = (int) y;
+               memcpy(&fo, a + (size_t) x * bpp, bpp);
+               memcpy(&ff, b + (size_t) x * bpp, bpp);
+            }
+            bad++;
+         }
+      }
+      const uint32_t sid = G.pending;
+      G.pending = 0;
+      if (nz == 0) {
+         G.empty_samples++;
+         fprintf(stderr, "[TU_FUSE_SSR_BLUR G2] mip %ux%u sample #%u EMPTY (empty=%llu)\n",
+                 W, H, sid, (unsigned long long) G.empty_samples);
+         continue;
+      }
+      G.samples++;
+      if (bad) G.bad_samples++;
+      if (bad)
+         fprintf(stderr, "[TU_FUSE_SSR_BLUR G2] mip %ux%u sample #%u FAIL: %llu/%llu diff "
+                 "(nz=%llu) [first (%d,%d) orig=0x%016llx fused=0x%016llx] (pass=%llu/%llu)\n",
+                 W, H, sid, (unsigned long long) bad, (unsigned long long) W * H,
+                 (unsigned long long) nz, fx, fy, (unsigned long long) fo, (unsigned long long) ff,
+                 (unsigned long long) (G.samples - G.bad_samples), (unsigned long long) G.samples);
+      else
+         fprintf(stderr, "[TU_FUSE_SSR_BLUR G2] mip %ux%u sample #%u PASS: 0/%llu diff "
+                 "(nz=%llu) (pass=%llu/%llu)\n",
+                 W, H, sid, (unsigned long long) W * H, (unsigned long long) nz,
+                 (unsigned long long) (G.samples - G.bad_samples), (unsigned long long) G.samples);
+   }
+}
+
+static int
+pons_sb_g2_find_or_alloc_locked(struct tu_device *dev, uint32_t W, uint32_t H, uint32_t set_sz)
+{
+   for (unsigned i = 0; i < PONS_SB_G2_MAX_MIPS; i++) {
+      if (s_sb_g2.m[i].used && s_sb_g2.m[i].dev == dev &&
+          s_sb_g2.m[i].W == W && s_sb_g2.m[i].H == H) {
+         if (s_sb_g2.m[i].ready && set_sz <= s_sb_g2.m[i].desc_stride)
+            return (int) i;
+         return -1;
+      }
+   }
+   int slot = -1;
+   for (unsigned i = 0; i < PONS_SB_G2_MAX_MIPS; i++) {
+      if (!s_sb_g2.m[i].used) { slot = (int) i; break; }
+   }
+   if (slot < 0)
+      return -1;
+   auto &G = s_sb_g2.m[slot];
+   G.used = true;
+   G.dev = dev;
+   G.W = W;
+   G.H = H;
+   G.init_failed = true;
+   for (unsigned side = 0; side < 2; side++) {
+      if (!pons_sb_scratch_rgba16f(dev, W, H, &G.img[side], &G.mem[side], &G.view[side],
+                                   &G.map[side], &G.off[side], &G.pitch[side]))
+         return -1;
+   }
+   uint32_t stride = align(MAX2(set_sz, 4096u), 256u);
+   if (tu_bo_init_new(dev, NULL, &G.desc_bo, (uint64_t) stride * 2u,
+                      TU_BO_ALLOC_NO_FLAGS, "pons_sb_g2_desc") != VK_SUCCESS ||
+       tu_bo_map(dev, G.desc_bo, NULL) != VK_SUCCESS)
+      return -1;
+   if (tu_bo_init_new(dev, NULL, &G.done_bo, 4096, TU_BO_ALLOC_NO_FLAGS,
+                      "pons_sb_g2_done") != VK_SUCCESS ||
+       tu_bo_map(dev, G.done_bo, NULL) != VK_SUCCESS)
+      return -1;
+   *(volatile uint32_t *) G.done_bo->map = 0;
+   G.desc_stride = stride;
+   G.ready = true;
+   G.init_failed = false;
+   fprintf(stderr, "[TU_FUSE_SSR_BLUR G2] scratch slot %d ready: %ux%u RGBA16F (pitch=%llu)\n",
+           slot, W, H, (unsigned long long) G.pitch[0]);
+   return slot;
+}
+
+template <chip CHIP>
+static uint32_t *
+pons_sb_desc_at(const struct tu_descriptor_set *set, unsigned desc_idx,
+                VkDescriptorType *type_out)
+{
+   if (!set || !set->layout || !set->mapped_ptr)
+      return NULL;
+   const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+   const uint32_t want_off = desc_idx * desc_bytes;
+   if (want_off + desc_bytes > set->layout->size)
+      return NULL;
+   const struct tu_descriptor_set_layout *L = set->layout;
+   for (uint32_t b = 0; b < L->binding_count; b++) {
+      const struct tu_descriptor_set_binding_layout *B = &L->binding[b];
+      if (!B->size || !B->array_size)
+         continue;
+      if (want_off >= B->offset && want_off < B->offset + (uint32_t) B->size * B->array_size) {
+         if ((want_off - B->offset) % B->size != 0)
+            return NULL;
+         if (type_out)
+            *type_out = B->type;
+         return set->mapped_ptr + want_off / 4;
+      }
+   }
+   return NULL;
+}
+
+static bool
+pons_sb_alloc_slot(struct tu_device *dev, uint32_t cons_used, unsigned *slot_out)
+{
+   unsigned usable = MAX_SETS;
+   int res = dev->physical_device->reserved_set_idx;
+   if (res >= 0 && (unsigned) res < usable)
+      usable = (unsigned) res;
+   for (unsigned cand = 4; cand < usable; cand++) {
+      if (!(cons_used & (1u << cand))) {
+         *slot_out = cand;
+         return true;
+      }
+   }
+   for (unsigned cand = 0; cand < usable; cand++) {
+      if (!(cons_used & (1u << cand))) {
+         *slot_out = cand;
+         return true;
+      }
+   }
+   return false;
+}
+
+template <chip CHIP>
+static void
+pons_sb_emit_fused_dispatch(struct tu_cmd_buffer *cmd, uint32_t W, uint32_t H,
+                            struct tu_shader *fused_sh, unsigned prod_slot,
+                            uint64_t prod_set_iova)
+{
+   struct tu_dispatch_info finfo = {};
+   finfo.blocks[0] = DIV_ROUND_UP(W, PONS_SB_TW);
+   finfo.blocks[1] = DIV_ROUND_UP(H, PONS_SB_TH);
+   finfo.blocks[2] = 1u;
+
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   struct tu_shader *osh = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   const uint32_t omax = ds->max_sets_bound;
+   const uint64_t oiova = ds->set_iova[prod_slot];
+   struct tu_descriptor_set *oset = ds->sets[prod_slot];
+   const uint32_t oraw = cmd->pons_sb.fuse_raw;
+   const bool oinf = cmd->pons_sb.in_fused;
+
+   cmd->pons_sb.in_fused = true;
+   cmd->state.shaders[MESA_SHADER_COMPUTE] = fused_sh;
+   cmd->state.cs_pipeline_dirty = true;
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   ds->set_iova[prod_slot] = prod_set_iova;
+   ds->sets[prod_slot] = NULL;
+   cmd->pons_sb.fuse_raw |= 1u << prod_slot;
+   ds->max_sets_bound = MAX2(omax, prod_slot + 1u);
+
+   tu_dispatch<CHIP>(cmd, &finfo);
+
+   cmd->state.shaders[MESA_SHADER_COMPUTE] = osh;
+   cmd->state.cs_pipeline_dirty = true;
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   ds->set_iova[prod_slot] = oiova;
+   ds->sets[prod_slot] = oset;
+   ds->max_sets_bound = omax;
+   cmd->pons_sb.fuse_raw = oraw;
+   cmd->pons_sb.in_fused = oinf;
+}
+
+template <chip CHIP>
+static bool
+pons_sb_dispatch_producer(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info,
+                          const struct pons_sb_shader_info *si)
+{
+   if (pons_sb_mode() == 9)
+      pons_sb_g2_poll_all(cmd->device);
+
+   if (cmd->pons_sb.armed && !cmd->pons_sb.decided) {
+      cmd->pons_sb.decided = true;
+      cmd->pons_sb.armed = false;
+      pons_sb_decision(cmd, false, "another 0675_cs before 0676_cs");
+      pons_sb_refresh_flags(cmd);
+   }
+
+   const char *why = NULL;
+   if (CHIP < A7XX || !cmd->device->physical_device->info->props.has_pred_bit)
+      why = "no CP predicate bits";
+   else if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      why = "secondary cmdbuf";
+   else if (cmd->state.pass)
+      why = "inside render pass";
+   else if (cmd->lpac_active && !cmd->lpac_sealed)
+      why = "LPAC prefix open";
+   else if (info->indirect || info->unaligned)
+      why = "indirect/unaligned dispatch";
+   else if (info->offsets[0] || info->offsets[1] || info->offsets[2] || info->blocks[2] != 1)
+      why = "nonzero dispatch offsets or blocks.z != 1";
+   else if (si->local_size[0] != 128 || si->local_size[1] != 1 || si->local_size[2] != 1)
+      why = "0675 local_size != 128x1x1";
+
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   uint32_t W = 0, H = 0;
+   uint64_t uav_va = 0, in_va = 0;
+   if (!why) {
+      const struct tu_descriptor_set *set = ds->sets[si->h_set];
+      if (!set || !set->layout || !set->mapped_ptr) {
+         why = "0675 descriptor set not bound/mapped";
+      } else {
+         VkDescriptorType ut = VK_DESCRIPTOR_TYPE_MAX_ENUM, it = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+         uint32_t *duav = pons_sb_desc_at<CHIP>(set, si->uav_desc, &ut);
+         uint32_t *din  = pons_sb_desc_at<CHIP>(set, si->h_tex_desc, &it);
+         if (!duav || ut != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+            why = "0675 UAV descriptor not STORAGE_IMAGE";
+         } else if (!din || (it != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                             it != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+            why = "0675 input descriptor not SAMPLED_IMAGE";
+         } else {
+            enum a6xx_format hw_fmt = tu_desc_get_format<CHIP>(duav);
+            tu_desc_get_dim<CHIP>(duav, &W, &H);
+            uav_va = tu_desc_get_addr<CHIP>(duav);
+            in_va  = tu_desc_get_addr<CHIP>(din);
+            if (hw_fmt != FMT6_16_16_16_16_FLOAT)
+               why = "0675 UAV format != RGBA16F";
+            else if (!W || !H || info->blocks[0] != DIV_ROUND_UP(W, 128u) || info->blocks[1] != H)
+               why = "0675 grid != (ceil(W/128), H, 1)";
+            else if (!uav_va || !in_va || uav_va == in_va)
+               why = "0675 UAV/input VA invalid or aliased";
+         }
+      }
+   }
+
+   uint64_t seq;
+   {
+      std::lock_guard<std::mutex> g(s_sba.mtx);
+      seq = ++s_sba.next_seq;
+   }
+   if (why) {
+      if (pons_sb_log_on())
+         fprintf(stderr, "[TU_FUSE_SSR_BLUR] #%llu NOT ARMED: %s\n",
+                 (unsigned long long) seq, why);
+      return false;
+   }
+
+   /* If an earlier skipped 0675 wrote this exact UAV and we don't read it, retire that skip */
+   for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+      auto &sk = cmd->pons_sb.skips[k];
+      if (sk.on && sk.va == uav_va && in_va != uav_va) {
+         pons_sb_unwatch(k, sk.seq);
+         sk.on = false;
+      }
+   }
+   pons_sb_refresh_flags(cmd);
+
+   if (__builtin_expect(!cmd->lpac_sealed, 0))
+      tu_lpac_seal_why(cmd, "pons_sb");
+   struct tu_cs *cs = &cmd->cs;
+   tu_emit_cache_flush<CHIP>(cmd);
+   tu7_set_pred_mask(cs, 1u << PONS_SB_PRED_H, 1u << PONS_SB_PRED_H);
+   uint32_t *run_val = cs->cur - 1;
+   tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(PRED_TEST) |
+                          CP_COND_REG_EXEC_0_PRED_BIT(PONS_SB_PRED_H));
+   tu_dispatch<CHIP>(cmd, info);
+   tu_cond_exec_end(cs);
+   cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+   cmd->state.cs_pipeline_dirty = true;
+
+   cmd->pons_sb.armed = true;
+   cmd->pons_sb.decided = false;
+   cmd->pons_sb.seq = seq;
+   cmd->pons_sb.prod_id = si->id;
+   cmd->pons_sb.run_val = run_val;
+   cmd->pons_sb.W = W;
+   cmd->pons_sb.H = H;
+   cmd->pons_sb.uav_va = uav_va;
+   cmd->pons_sb.in_va = in_va;
+   cmd->pons_sb.prod_set = si->h_set;
+   cmd->pons_sb.uav_desc = si->uav_desc;
+   cmd->pons_sb.prod_set_iova = ds->set_iova[si->h_set];
+   cmd->pons_sb.nbtw = 0;
+   cmd->pons_sb.why = NULL;
+   pons_sb_refresh_flags(cmd);
+   return true;
+}
+
+template <chip CHIP>
+static bool
+pons_sb_dispatch_consumer(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info,
+                          struct tu_shader *cons_sh, const struct pons_sb_shader_info *si)
+{
+   if (pons_sb_mode() == 9)
+      pons_sb_g2_poll_all(cmd->device);
+
+   if (!cmd->pons_sb.armed || cmd->pons_sb.decided)
+      return false;
+
+   cmd->pons_sb.decided = true;
+   cmd->pons_sb.armed = false;
+   pons_sb_refresh_flags(cmd);
+
+   const uint32_t W = cmd->pons_sb.W, H = cmd->pons_sb.H;
+   const char *why = NULL;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      why = "0676 in secondary cmdbuf";
+   else if (cmd->state.pass)
+      why = "0676 inside render pass";
+   else if (info->indirect || info->unaligned)
+      why = "0676 indirect/unaligned";
+   else if (info->offsets[0] || info->offsets[1] || info->offsets[2] || info->blocks[2] != 1)
+      why = "0676 nonzero offsets or blocks.z != 1";
+   else if (si->local_size[0] != 1 || si->local_size[1] != 128 || si->local_size[2] != 1)
+      why = "0676 local_size != 1x128x1";
+   else if (info->blocks[0] != W || info->blocks[1] != DIV_ROUND_UP(H, 128u))
+      why = "0676 grid != (W, ceil(H/128), 1)";
+
+   struct tu_descriptor_state *ds = &cmd->descriptors[VK_PIPELINE_BIND_POINT_COMPUTE];
+   if (!why) {
+      const struct tu_descriptor_set *set = ds->sets[si->h_set];
+      if (!set || !set->layout || !set->mapped_ptr) {
+         why = "0676 descriptor set not bound/mapped";
+      } else {
+         VkDescriptorType tt = VK_DESCRIPTOR_TYPE_MAX_ENUM, ut = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+         uint32_t *dtex = pons_sb_desc_at<CHIP>(set, si->h_tex_desc, &tt);
+         uint32_t *duav = pons_sb_desc_at<CHIP>(set, si->uav_desc, &ut);
+         if (!dtex || (tt != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                       tt != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+            why = "0676 input descriptor not SAMPLED_IMAGE";
+         } else if (!duav || ut != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+            why = "0676 UAV descriptor not STORAGE_IMAGE";
+         } else {
+            uint32_t tw = 0, th = 0, uw = 0, uh = 0;
+            tu_desc_get_dim<CHIP>(dtex, &tw, &th);
+            tu_desc_get_dim<CHIP>(duav, &uw, &uh);
+            uint64_t tva = tu_desc_get_addr<CHIP>(dtex);
+            uint64_t uva = tu_desc_get_addr<CHIP>(duav);
+            if (tva != cmd->pons_sb.uav_va)
+               why = "0676 input VA != 0675 UAV VA";
+            else if (tu_desc_get_format<CHIP>(dtex) != FMT6_16_16_16_16_FLOAT || tw != W || th != H)
+               why = "0676 input format/extent mismatch";
+            else if (tu_desc_get_format<CHIP>(duav) != FMT6_16_16_16_16_FLOAT || uw != W || uh != H)
+               why = "0676 UAV format/extent mismatch";
+            else if (!uva || uva == cmd->pons_sb.uav_va || uva == cmd->pons_sb.in_va)
+               why = "0676 UAV aliases 0675 UAV or input";
+         }
+      }
+   }
+
+   unsigned prod_slot = 0;
+   if (!why) {
+      uint32_t cons_used = si->set_mask;
+      for (unsigned s = 0; s < ds->max_sets_bound && s < MAX_SETS; s++)
+         cons_used |= 1u << s;
+      if (!pons_sb_alloc_slot(cmd->device, cons_used, &prod_slot))
+         why = "no spare bindless slot for 0675 set";
+   }
+
+   struct tu_shader *fused_sh = NULL;
+   if (!why) {
+      const char *bwhy = NULL;
+      fused_sh = pons_sb_fused_shader(cmd->device, cons_sh, cmd->pons_sb.prod_id,
+                                      prod_slot, &bwhy);
+      if (!fused_sh)
+         why = bwhy ? bwhy : "fused CS build failed";
+   }
+
+   if (why) {
+      pons_sb_decision(cmd, false, why);
+      return false;
+   }
+
+   if (__builtin_expect(!cmd->lpac_sealed, 0))
+      tu_lpac_seal_why(cmd, "pons_sb");
+   const int mode = pons_sb_mode();
+   if (mode == 9) {
+      /* G2 mode: run untouched original 0676 into real output first */
+      tu_dispatch<CHIP>(cmd, info);
+      pons_sb_decision(cmd, true, "G2 mode 9 (orig frame + per-mip scratch verify)");
+
+      const unsigned uset = si->uav_set;
+      const struct tu_descriptor_set *orig_set = ds->sets[uset];
+      const uint32_t set_sz = orig_set->layout->size;
+      const uint32_t desc_bytes = FDL6_TEX_CONST_DWORDS * 4;
+      uint32_t sample = 0;
+      uint64_t desc_iova0 = 0, desc_iova1 = 0, done_iova = 0;
+      {
+         std::lock_guard<std::mutex> g(s_sb_g2.mtx);
+         if (!s_sb_g2.every) {
+            const char *ev = getenv("TU_FUSE_SSR_BLUR_G2_EVERY");
+            const char *fv = getenv("TU_FUSE_SSR_BLUR_G2_FIRST");
+            int e = ev && ev[0] ? atoi(ev) : 30;
+            int f = fv && fv[0] ? atoi(fv) : 3;
+            s_sb_g2.every = e > 0 ? (uint32_t) e : 30;
+            s_sb_g2.first = f >= 0 ? (uint32_t) f : 3;
+         }
+         int slot = pons_sb_g2_find_or_alloc_locked(cmd->device, W, H, set_sz);
+         if (slot >= 0) {
+            auto &G = s_sb_g2.m[slot];
+            if (!G.pending && (G.samples < s_sb_g2.first || ++G.since >= s_sb_g2.every)) {
+               G.since = 0;
+               G.pending = ++G.next_id;
+               sample = G.pending;
+               uint8_t *m0 = (uint8_t *) G.desc_bo->map;
+               uint8_t *m1 = m0 + G.desc_stride;
+               memcpy(m0, orig_set->mapped_ptr, set_sz);
+               memcpy(m1, orig_set->mapped_ptr, set_sz);
+               VK_FROM_HANDLE(tu_image_view, va, G.view[0]);
+               VK_FROM_HANDLE(tu_image_view, vb, G.view[1]);
+               uint32_t off = (uint32_t) si->uav_desc * desc_bytes;
+               memcpy(m0 + off, va->view.storage_descriptor, sizeof(va->view.storage_descriptor));
+               memcpy(m1 + off, vb->view.storage_descriptor, sizeof(vb->view.storage_descriptor));
+               desc_iova0 = G.desc_bo->iova | BINDLESS_DESCRIPTOR_64B;
+               desc_iova1 = (G.desc_bo->iova + G.desc_stride) | BINDLESS_DESCRIPTOR_64B;
+               done_iova = G.done_bo->iova;
+            }
+         }
+      }
+      if (!sample)
+         return true;
+
+      cmd->pons_sb.in_g2 = true;
+      const uint64_t saved_iova = ds->set_iova[uset];
+      /* Replay 1: original 0676_cs into scratch A */
+      ds->set_iova[uset] = desc_iova0;
+      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      tu_dispatch<CHIP>(cmd, info);
+
+      /* Replay 2: fused 32x16 2D LDS CS into scratch B */
+      ds->set_iova[uset] = desc_iova1;
+      pons_sb_emit_fused_dispatch<CHIP>(cmd, W, H, fused_sh, prod_slot,
+                                        cmd->pons_sb.prod_set_iova);
+      ds->set_iova[uset] = saved_iova;
+      cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
+      cmd->state.cs_pipeline_dirty = true;
+      cmd->pons_sb.in_g2 = false;
+
+      VkCommandBuffer h = tu_cmd_buffer_to_handle(cmd);
+      VkMemoryBarrier2 mb = {};
+      mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+      mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+      mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+      VkDependencyInfo di = {};
+      di.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+      di.memoryBarrierCount = 1;
+      di.pMemoryBarriers = &mb;
+      tu_CmdPipelineBarrier2(h, &di);
+      tu_emit_cache_flush<CHIP>(cmd);
+      struct tu_cs *cs = &cmd->cs;
+      tu_cs_emit_wfi(cs);
+      tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+      tu_cs_emit_qw(cs, done_iova);
+      tu_cs_emit(cs, sample);
+      return true;
+   }
+
+   /* Mode 1 (safe: 0675 kept) or Mode 2 (aggressive: 0675 skipped + watched) */
+   bool skipped = false;
+   int skip_slot = -1;
+   if (mode == 2) {
+      for (unsigned k = 0; k < PONS_SB_MAX_SKIPS; k++) {
+         if (!cmd->pons_sb.skips[k].on) {
+            skip_slot = (int) k;
+            break;
+         }
+      }
+      if (skip_slot >= 0) {
+         *cmd->pons_sb.run_val = 0;
+         skipped = true;
+      }
+   }
+
+   pons_sb_emit_fused_dispatch<CHIP>(cmd, W, H, fused_sh, prod_slot,
+                                     cmd->pons_sb.prod_set_iova);
+
+   if (skipped) {
+      auto &sk = cmd->pons_sb.skips[skip_slot];
+      sk.on = true;
+      sk.val = cmd->pons_sb.run_val;
+      sk.orig = 1u << PONS_SB_PRED_H;
+      sk.seq = cmd->pons_sb.seq;
+      sk.va = cmd->pons_sb.uav_va;
+      sk.lo = cmd->pons_sb.uav_va;
+      sk.hi = cmd->pons_sb.uav_va + (uint64_t) W * H * 8u;
+      {
+         std::lock_guard<std::mutex> g(s_sba.mtx);
+         s_sba.watch_seq[skip_slot] = sk.seq;
+         s_sba.watch_lo[skip_slot] = sk.lo;
+         s_sba.watch_hi[skip_slot] = sk.hi;
+      }
+      pons_sb_refresh_flags(cmd);
+   }
+   pons_sb_decision(cmd, true, skipped ? "mode 2 (0675 skipped, 32x16 2D LDS fused)"
+                                       : "mode 1 (safe, 0675 kept, 32x16 2D LDS fused)");
+   return true;
+}
+
+template <chip CHIP>
+static bool
+pons_sb_dispatch(struct tu_cmd_buffer *cmd, const struct tu_dispatch_info *info)
+{
+   struct tu_shader *sh = cmd->state.shaders[MESA_SHADER_COMPUTE];
+   if (!sh || !sh->pons_sb_role)
+      return false;
+   struct pons_sb_shader_info si;
+   if (!pons_sb_get_info(sh, &si))
+      return false;
+   if (si.kind == 1)
+      return pons_sb_dispatch_producer<CHIP>(cmd, info, &si);
+   if (si.kind == 2)
+      return pons_sb_dispatch_consumer<CHIP>(cmd, info, sh, &si);
+   return false;
+}
+/* ==== end PONS v133 SSR-Blur (dispatch + G2) ============================== */
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdDispatchBase(VkCommandBuffer commandBuffer,
@@ -16345,6 +19521,15 @@ tu_CmdDispatchBase(VkCommandBuffer commandBuffer,
    info.offsets[2] = base_z;
    if (__builtin_expect(pons_c1_mode() != 0, 0) &&   /* PONS v122 C1 */
        pons_c1_dispatch<CHIP>(cmd_buffer, &info))
+      return;
+   if (__builtin_expect(pons_csf_any_mode() != 0, 0) && !cmd_buffer->pons_csf.in_g2 && /* PONS v131 CS */
+       pons_csf_dispatch<CHIP>(cmd_buffer, &info))
+      return;
+   if (__builtin_expect(pons_c5_mode() != 0, 0) &&   /* PONS v131 C5 */
+       pons_c5_dispatch<CHIP>(cmd_buffer, &info))
+      return;
+   if (__builtin_expect(pons_sb_mode() != 0, 0) && !cmd_buffer->pons_sb.in_g2 && /* PONS v133 SSR-Blur */
+       pons_sb_dispatch<CHIP>(cmd_buffer, &info))
       return;
    tu_dispatch<CHIP>(cmd_buffer, &info);
 }
@@ -16778,6 +19963,16 @@ tu_barrier(struct tu_cmd_buffer *cmd,
                                                 by_region);
       pons_bt_record(srcStage, dstStage, (uint32_t)src_flags, (uint32_t)dst_flags, (uint32_t)cache->flush_bits, cmd->state.pass != NULL, gmem);
    }
+   /* PONS v135: mirror LPAC-relevant barrier flushes so bypassed GFX ops on cmd->cs
+    * cannot steal cache flushes needed by subsequent LPAC dispatches. */
+   if (pons_lpac_v2() && cmd->lpac_active && !cmd->lpac_sealed && !cmd->state.pass) {
+      const BITMASK_ENUM(tu_cmd_flush_bits) lpac_mask =
+         TU_CMD_FLAG_CACHE_CLEAN | TU_CMD_FLAG_CACHE_INVALIDATE |
+         TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE |
+         TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_WAIT_FOR_ME |
+         TU_CMD_FLAG_WAIT_MEM_WRITES | TU_CMD_FLAG_CCHE_INVALIDATE;
+      cmd->lpac_flush_bits |= cache->flush_bits & lpac_mask;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -16840,7 +20035,7 @@ tu_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
                                    const VkConditionalRenderingBeginInfoEXT *pConditionalRenderingBegin)
 {
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "CondRender"); pons_lpac_trace(cmd, __func__);
 
    cmd->state.predication_active = true;
 
@@ -16968,7 +20163,8 @@ tu_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
 {
    /* Almost the same as tu_write_event, but also allowed in renderpass */
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
-   if (!cmd->lpac_sealed) tu_lpac_seal(cmd); pons_lpac_trace(cmd, __func__);
+   if (!cmd->lpac_sealed) tu_lpac_seal_why(cmd, "WriteBufMarker"); pons_lpac_trace(cmd, __func__);
+   cmd->lpac_has_gfx_buf_write = true;
    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
 
    uint64_t va = vk_buffer_address(&buffer->vk, dstOffset);
@@ -18001,3 +21197,391 @@ pons_c4_g2_after_rp(struct tu_cmd_buffer *cmd)
    TU_CALLX(cmd->device, pons_c4_g2_after_rp_impl)(cmd);
 }
 /* ==== end PONS v128 C4 (G2) =============================================== */
+
+/* ==== PONS v131 C5: G2 bit-exact compare (TU_FUSE_SSR_COPY=9) ============ */
+static struct {
+   std::mutex mtx;
+   struct tu_device *dev;
+   bool ready, init_failed;
+   uint32_t W, H, mips;
+   VkImage scratch_img;
+   VkDeviceMemory scratch_mem;
+   VkImageView scratch_view;
+   VkImage lin_img[2];
+   VkDeviceMemory lin_mem[2];
+   VkImageView lin_view[2];
+   uint8_t *lin_map[2];
+   VkDeviceSize lin_off[2], lin_pitch[2];
+   struct tu_bo *done_bo;
+   uint32_t seen, pending;
+   uint64_t samples, bad_samples, empty_samples;
+} s_g2c5;
+
+static bool
+pons_c5_g2_want(uint32_t *sample)
+{
+   static uint32_t every = 0, first = 0;
+   if (!every) {
+      const char *e = getenv("TU_FUSE_SSR_COPY_G2_EVERY");
+      const char *f = getenv("TU_FUSE_SSR_COPY_G2_FIRST");
+      every = (e && atoi(e) > 0) ? (uint32_t) atoi(e) : 30u;
+      first = (f && atoi(f) >= 0) ? (uint32_t) atoi(f) : 3u;
+   }
+   std::lock_guard<std::mutex> g(s_g2c5.mtx);
+   if (s_g2c5.init_failed || s_g2c5.pending)
+      return false;
+   const uint32_t n = ++s_g2c5.seen;
+   if (n > first && ((n - 1) % every) != 0)
+      return false;
+   s_g2c5.pending = n;
+   *sample = n;
+   return true;
+}
+
+static bool
+pons_c5_g2_lin_image(struct tu_device *dev, uint32_t W, uint32_t H,
+                     VkImage *img, VkDeviceMemory *mem, VkImageView *view,
+                     uint8_t **map, VkDeviceSize *off, VkDeviceSize *pitch)
+{
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkImageCreateInfo ci = {};
+   ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+   ci.imageType = VK_IMAGE_TYPE_2D;
+   ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+   ci.extent = { W, H, 1 };
+   ci.mipLevels = 1;
+   ci.arrayLayers = 1;
+   ci.samples = VK_SAMPLE_COUNT_1_BIT;
+   ci.tiling = VK_IMAGE_TILING_LINEAR;
+   ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   if (d->CreateImage(dh, &ci, NULL, img) != VK_SUCCESS)
+      return false;
+   VkMemoryRequirements mr;
+   d->GetImageMemoryRequirements(dh, *img, &mr);
+   int type = -1;
+   for (uint32_t i = 0; i < dev->physical_device->memory.type_count; i++) {
+      if (!(mr.memoryTypeBits & (1u << i)))
+         continue;
+      VkMemoryPropertyFlags f = dev->physical_device->memory.types[i];
+      if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         continue;
+      if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
+         type = (int) i;
+         break;
+      }
+      if (type < 0)
+         type = (int) i;
+   }
+   if (type < 0)
+      return false;
+   VkMemoryAllocateInfo ai = {};
+   ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+   ai.allocationSize = mr.size;
+   ai.memoryTypeIndex = (uint32_t) type;
+   if (d->AllocateMemory(dh, &ai, NULL, mem) != VK_SUCCESS)
+      return false;
+   if (d->BindImageMemory(dh, *img, *mem, 0) != VK_SUCCESS)
+      return false;
+   void *p = NULL;
+   if (d->MapMemory(dh, *mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)
+      return false;
+   *map = (uint8_t *) p;
+   VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+   VkSubresourceLayout lay;
+   d->GetImageSubresourceLayout(dh, *img, &sub, &lay);
+   *off = lay.offset;
+   *pitch = lay.rowPitch;
+   VkImageViewCreateInfo vi = {};
+   vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+   vi.image = *img;
+   vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+   vi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+   vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+   return d->CreateImageView(dh, &vi, NULL, view) == VK_SUCCESS;
+}
+
+static bool
+pons_c5_g2_init_locked(struct tu_device *dev, uint32_t W, uint32_t H, uint32_t mips)
+{
+   if (s_g2c5.ready)
+      return s_g2c5.W == W && s_g2c5.H == H && s_g2c5.mips == mips;
+   if (s_g2c5.init_failed)
+      return false;
+   s_g2c5.init_failed = true;
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   /* Create UBWC OPTIMAL image with exact same mip count & usage as dst (0x410a15b000) */
+   VkImageCreateInfo ci = {};
+   ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+   ci.imageType = VK_IMAGE_TYPE_2D;
+   ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+   ci.extent = { W, H, 1 };
+   ci.mipLevels = mips ? mips : 1;
+   ci.arrayLayers = 1;
+   ci.samples = VK_SAMPLE_COUNT_1_BIT;
+   ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+   ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   if (d->CreateImage(dh, &ci, NULL, &s_g2c5.scratch_img) != VK_SUCCESS)
+      return false;
+   VkMemoryRequirements mr;
+   d->GetImageMemoryRequirements(dh, s_g2c5.scratch_img, &mr);
+   int type = -1;
+   for (uint32_t i = 0; i < dev->physical_device->memory.type_count; i++) {
+      if (!(mr.memoryTypeBits & (1u << i)))
+         continue;
+      if (dev->physical_device->memory.types[i] & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+         type = (int) i;
+         break;
+      }
+      if (type < 0)
+         type = (int) i;
+   }
+   if (type < 0)
+      return false;
+   VkMemoryAllocateInfo ai = {};
+   ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+   ai.allocationSize = mr.size;
+   ai.memoryTypeIndex = (uint32_t) type;
+   if (d->AllocateMemory(dh, &ai, NULL, &s_g2c5.scratch_mem) != VK_SUCCESS)
+      return false;
+   if (d->BindImageMemory(dh, s_g2c5.scratch_img, s_g2c5.scratch_mem, 0) != VK_SUCCESS)
+      return false;
+   VkImageViewCreateInfo vi = {};
+   vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+   vi.image = s_g2c5.scratch_img;
+   vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+   vi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+   vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+   if (d->CreateImageView(dh, &vi, NULL, &s_g2c5.scratch_view) != VK_SUCCESS)
+      return false;
+   for (unsigned k = 0; k < 2; k++) {
+      if (!pons_c5_g2_lin_image(dev, W, H, &s_g2c5.lin_img[k], &s_g2c5.lin_mem[k],
+                                &s_g2c5.lin_view[k], &s_g2c5.lin_map[k],
+                                &s_g2c5.lin_off[k], &s_g2c5.lin_pitch[k]))
+         return false;
+   }
+   if (tu_bo_init_new(dev, NULL, &s_g2c5.done_bo, 4096, TU_BO_ALLOC_NO_FLAGS,
+                      "pons_c5_g2") != VK_SUCCESS)
+      return false;
+   if (tu_bo_map(dev, s_g2c5.done_bo, NULL) != VK_SUCCESS)
+      return false;
+   *(volatile uint32_t *) s_g2c5.done_bo->map = 0;
+   s_g2c5.W = W;
+   s_g2c5.H = H;
+   s_g2c5.mips = mips;
+   s_g2c5.dev = dev;
+   s_g2c5.ready = true;
+   s_g2c5.init_failed = false;
+   fprintf(stderr, "[TU_FUSE_SSR_COPY G2] scratch %ux%u RGBA16F mips=%u ready (lin pitch=%llu)\n",
+           W, H, mips, (unsigned long long) s_g2c5.lin_pitch[0]);
+   return true;
+}
+
+static void
+pons_c5_g2_poll(struct tu_device *dev)
+{
+   std::lock_guard<std::mutex> g(s_g2c5.mtx);
+   if (!s_g2c5.pending || !s_g2c5.ready || s_g2c5.dev != dev)
+      return;
+   uint32_t done = *(volatile uint32_t *) s_g2c5.done_bo->map;
+   if (done != s_g2c5.pending)
+      return;
+   VkDevice dh = tu_device_to_handle(dev);
+   const struct vk_device_dispatch_table *d = &dev->vk.dispatch_table;
+   VkMappedMemoryRange r[2] = {};
+   for (unsigned k = 0; k < 2; k++) {
+      r[k].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+      r[k].memory = s_g2c5.lin_mem[k];
+      r[k].size = VK_WHOLE_SIZE;
+   }
+   d->InvalidateMappedMemoryRanges(dh, 2, r);
+   const uint32_t W = s_g2c5.W, H = s_g2c5.H;
+   uint64_t bad = 0, nonzero = 0;
+   uint32_t max_ulp = 0;
+   uint64_t fo = 0, ff = 0;
+   int fx = -1, fy = -1;
+   for (uint32_t y = 0; y < H; y++) {
+      const uint64_t *a = (const uint64_t *) (s_g2c5.lin_map[0] + s_g2c5.lin_off[0] +
+                                              y * s_g2c5.lin_pitch[0]);
+      const uint64_t *b = (const uint64_t *) (s_g2c5.lin_map[1] + s_g2c5.lin_off[1] +
+                                              y * s_g2c5.lin_pitch[1]);
+      if ((y & 7) == 0) {
+         for (uint32_t x = 0; x < W; x += 8)
+            nonzero += a[x] != 0;
+      }
+      if (!memcmp(a, b, (size_t) W * 8))
+         continue;
+      for (uint32_t x = 0; x < W; x++) {
+         if (a[x] == b[x])
+            continue;
+         if (!bad) {
+            fx = (int) x;
+            fy = (int) y;
+            fo = a[x];
+            ff = b[x];
+         }
+         bad++;
+         for (unsigned c = 0; c < 4; c++) {
+            uint16_t ha = (uint16_t) ((a[x] >> (16 * c)) & 0xffffu);
+            uint16_t hb = (uint16_t) ((b[x] >> (16 * c)) & 0xffffu);
+            if (ha == hb)
+               continue;
+            uint32_t du = ((ha ^ hb) & 0x8000u) ? 65535u :
+                          (uint32_t) (ha > hb ? ha - hb : hb - ha);
+            if (du > max_ulp)
+               max_ulp = du;
+         }
+      }
+   }
+   const bool empty = nonzero == 0;
+   if (empty) {
+      s_g2c5.empty_samples++;
+   } else {
+      s_g2c5.samples++;
+      if (bad)
+         s_g2c5.bad_samples++;
+   }
+   fprintf(stderr, "[TU_FUSE_SSR_COPY G2] sample=%u dim=%ux%u mips=%u "
+           "mismatched_px=%llu/%llu max_f16_ulp=%u first=(%d,%d) "
+           "orig=%016llx fused=%016llx orig_nonzero_1of64=%llu "
+           "samples=%llu bad=%llu empty=%llu %s\n",
+           s_g2c5.pending, W, H, s_g2c5.mips,
+           (unsigned long long) bad, (unsigned long long) W * H, max_ulp,
+           fx, fy, (unsigned long long) fo, (unsigned long long) ff,
+           (unsigned long long) nonzero,
+           (unsigned long long) s_g2c5.samples,
+           (unsigned long long) s_g2c5.bad_samples,
+           (unsigned long long) s_g2c5.empty_samples,
+           empty ? "EMPTY" : bad ? "MISMATCH" : "EXACT");
+   s_g2c5.pending = 0;
+}
+
+template <chip CHIP>
+static void
+pons_c5_g2_capture(struct tu_cmd_buffer *cmd, uint32_t sample,
+                   const struct pons_c5_view_rec *dst_rec)
+{
+   const uint32_t W = dst_rec->width, H = dst_rec->height, mips = dst_rec->mip_levels;
+   VkImage scratch_img = VK_NULL_HANDLE, lin0 = VK_NULL_HANDLE, lin1 = VK_NULL_HANDLE;
+   VkImageView scratch_view = VK_NULL_HANDLE;
+   uint64_t done_iova = 0;
+   {
+      std::lock_guard<std::mutex> g(s_g2c5.mtx);
+      if (!pons_c5_g2_init_locked(cmd->device, W, H, mips)) {
+         fprintf(stderr, "[TU_FUSE_SSR_COPY G2] scratch setup failed, G2 disabled\n");
+         s_g2c5.init_failed = true;
+         s_g2c5.pending = 0;
+         return;
+      }
+      scratch_img = s_g2c5.scratch_img;
+      scratch_view = s_g2c5.scratch_view;
+      lin0 = s_g2c5.lin_img[0];
+      lin1 = s_g2c5.lin_img[1];
+      done_iova = s_g2c5.done_bo->iova;
+   }
+
+   VkCommandBuffer h = tu_cmd_buffer_to_handle(cmd);
+   VkCommandBuffer sh = tu_cmd_buffer_to_handle(cmd->pons_c5.rp_sec);
+   const struct vk_device_dispatch_table *d = &cmd->device->vk.dispatch_table;
+   cmd->pons_c5.in_g2 = true;
+
+   /* 1. Copy real cs.0cdb6e2c output (dst mip 0) -> lin0 */
+   VkMemoryBarrier2 mb1 = {};
+   mb1.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+   mb1.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   mb1.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   mb1.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   mb1.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   VkDependencyInfo di1 = {};
+   di1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+   di1.memoryBarrierCount = 1;
+   di1.pMemoryBarriers = &mb1;
+   tu_CmdPipelineBarrier2(h, &di1);
+
+   VkImageCopy2 reg = {};
+   reg.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+   reg.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+   reg.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+   reg.extent = { W, H, 1 };
+
+   VkCopyImageInfo2 c0 = {};
+   c0.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+   c0.srcImage = dst_rec->vk_image;
+   c0.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+   c0.dstImage = lin0;
+   c0.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   c0.regionCount = 1;
+   c0.pRegions = &reg;
+   d->CmdCopyImage2(h, &c0);
+
+   /* 2. Replay RP fs.035d5a95 directly into scratch UBWC mip 0 */
+   VkRenderingAttachmentInfo att = {};
+   att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+   att.imageView = scratch_view;
+   att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   att.resolveMode = VK_RESOLVE_MODE_NONE;
+   att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   VkRenderingInfo ri = {};
+   ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+   ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+   ri.renderArea = { { 0, 0 }, { W, H } };
+   ri.layerCount = 1;
+   ri.colorAttachmentCount = 1;
+   ri.pColorAttachments = &att;
+   tu_CmdBeginRendering<CHIP>(h, &ri);
+   tu_CmdExecuteCommands(h, 1, &sh);
+   tu_CmdEndRendering2EXT(h, NULL);
+
+   /* 3. Copy scratch UBWC mip 0 -> lin1 */
+   VkMemoryBarrier2 mb2 = {};
+   mb2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+   mb2.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   mb2.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   mb2.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   mb2.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+   VkDependencyInfo di2 = {};
+   di2.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+   di2.memoryBarrierCount = 1;
+   di2.pMemoryBarriers = &mb2;
+   tu_CmdPipelineBarrier2(h, &di2);
+
+   VkCopyImageInfo2 c1 = {};
+   c1.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+   c1.srcImage = scratch_img;
+   c1.srcImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   c1.dstImage = lin1;
+   c1.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   c1.regionCount = 1;
+   c1.pRegions = &reg;
+   d->CmdCopyImage2(h, &c1);
+
+   /* 4. Flush for host read + write fence */
+   VkMemoryBarrier2 mb3 = {};
+   mb3.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+   mb3.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+   mb3.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   mb3.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+   mb3.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   VkDependencyInfo di3 = {};
+   di3.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+   di3.memoryBarrierCount = 1;
+   di3.pMemoryBarriers = &mb3;
+   tu_CmdPipelineBarrier2(h, &di3);
+   tu_emit_cache_flush<CHIP>(cmd);
+   struct tu_cs *cs = &cmd->cs;
+   tu_cs_emit_wfi(cs);
+   tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+   tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 3);
+   tu_cs_emit_qw(cs, done_iova);
+   tu_cs_emit(cs, sample);
+   cmd->pons_c5.in_g2 = false;
+}
+/* ==== end PONS v131 C5 (G2) ============================================== */
+
